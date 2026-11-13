@@ -1,0 +1,713 @@
+import { EXPIRIES, TIMEFRAMES, SPOT, FUTURE, ATM, AS_OF, fmt, short, optionQuote, optionChain, candles, gexSnapshot, displayGexProfile, compactGexProfile, analysisSnapshot, dataMode, marketStatus, trimGexProfile, chainTrend, setLiveState, updateLiveChain, updateLiveQuotes, setLiveHistory, mergeLiveHistory, lastLiveCandleTime, hasLiveCandles, liveHistoryComplete } from './data.js';
+import { renderBreadthWidget } from './breadth.js';
+import { gammaCurveChart, gexSessionChart } from './gex-charts.js';
+import { buildUp, buildUpTag } from './build-up.js';
+import { renderLiveFlow, renderOiFlowCard, staleQuote, wallShift } from './intraday.js';
+import { renderTapeSection, setupTape } from './tape.js';
+import { setupCandleCharts, destroyCandleCharts, redrawCandleCharts, refreshCandleCharts, resetChartViews, jumpToLatestChart, chartGridEnabled, setChartGridEnabled, chartVolumeEnabled, setChartVolumeEnabled, sparkline, multiLine, bars } from './charts.js';
+import { renderContractAttractiveness, renderQuickAnalysis } from './quick-analysis.js';
+import { chartIndicatorSettings, setChartIndicatorSettings, activeIndicatorCount, indicatorSettingsDialog, indicatorSettingsFromForm } from './indicator-settings.js';
+import { defaultIndicatorSettings } from './indicators.js';
+import { PROFILE_COMPARISONS, spotProfileSettings, setSpotProfileSettings, spotProfileSnapshot } from './oi-profile.js';
+import { createNewsController, renderNewsPage } from './news.js';
+
+const icons={
+  terminal:'<path d="M3 3v18h18"/><path d="m6 15 4-4 3 2 5-7"/>',chain:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16m6-16v16"/>',gex:'<path d="M3 20V4h18"/><path d="M6 15h3v-5H6zM11 17h3V7h-3zM16 13h3V5h-3z"/>',analytics:'<path d="M4 20V9m6 11V4m6 16v-8m4 8V7"/>',strategies:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',news:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h6M7 12h4M7 16h4m4-8h3v8h-3z"/>',watchlist:'<path d="M5 4h14v16l-7-4-7 4z"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',moon:'<path d="M20 15.4A8 8 0 0 1 8.6 4 8 8 0 1 0 20 15.4z"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',cross:'<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',close:'<path d="M18 6 6 18M6 6l12 12"/>',expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',pin:'<path d="M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7"/>',chevron:'<path d="m6 9 6 6 6-6"/>',left:'<path d="m15 18-6-6 6-6"/>',right:'<path d="m9 18 6-6-6-6"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
+};
+icons.settings='<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--surface-low)"/><circle cx="15" cy="17" r="2" fill="var(--surface-low)"/>';
+const icon=(name,size=18)=>`<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+const nav=[['/','Terminal','terminal'],['/option-chain','Option Chain','chain'],['/gex','GEX','gex'],['/analytics','Analytics','analytics'],['/strategies','Strategies','strategies'],['/news','News','news'],['/watchlist','Watchlist','watchlist']];
+const state={expiry:EXPIRIES[0],ce:ATM,pe:ATM,timeframes:{future:'5m',spot:'5m',vix:'5m',ce:'5m',pe:'5m'},timeframeMenu:null,indicatorMenu:false,indicatorDraft:null,gexOverlay:false,scalperMode:false,chartsOnly:false,settingsOpen:false,chartColumns:[36,36,28],scalperColumns:[33,34,33],spotRows:[72,28],optionRows:[50,50],layoutRows:[62,38],chainTab:'chain',insightTab:'quick',detail:null,fyersSetupOpen:false,pinned:[],draft:{'/option-chain':{expiry:EXPIRIES[0],ce:ATM,pe:ATM},'/gex':{expiry:EXPIRIES[0],scope:'single'},'/analytics':{expiry:EXPIRIES[0]}},chainRange:41,status:'demo',statusMenu:false,expanded:null,split:[52,24,24],splitNarrow:[65,35],previousNarrow:window.innerWidth<1500};
+const root=document.getElementById('app');
+// Layout, chart and comparison choices persist per browser (storage may be blocked).
+const LAYOUT_KEY='terminal-layout-v1';
+const layoutKeys=['timeframes','gexOverlay','scalperMode','chartsOnly','chartColumns','scalperColumns','spotRows','optionRows','layoutRows','split','splitNarrow','chainRange','pinned','chainTab','insightTab'];
+function loadLayout(){
+  try{
+    const saved=JSON.parse(localStorage.getItem(LAYOUT_KEY)||'{}');
+    for(const name of layoutKeys){
+      if(!(name in saved))continue;
+      // 55/23/22 was the old default, saved on every render; only widths the user dragged are kept.
+      if(name==='split'&&String(saved.split)==='55,23,22')continue;
+      const fallback=state[name],value=saved[name];
+      if(name==='pinned'){if(Array.isArray(value)&&value.every(item=>typeof item==='string'&&item.split('|').length===3))state.pinned=value.slice(-6)}
+      else if(name==='timeframes'){for(const id of Object.keys(fallback))if(TIMEFRAMES.includes(value?.[id]))fallback[id]=value[id]}
+      else if(name==='chainRange'){if([11,21,41,'full'].includes(value))state.chainRange=value}
+      else if(name==='chainTab'){if(['chain','compare'].includes(value))state.chainTab=value}
+      else if(name==='insightTab'){if(['quick','gex'].includes(value))state.insightTab=value}
+      else if(Array.isArray(fallback)){if(Array.isArray(value)&&value.length===fallback.length&&value.every(n=>Number.isFinite(n)&&n>0&&n<100))state[name]=value.slice()}
+      else if(typeof fallback==='boolean'&&typeof value==='boolean')state[name]=value;
+    }
+  }catch{}
+}
+let layoutTimer=null;
+function saveLayout(){
+  clearTimeout(layoutTimer);
+  layoutTimer=setTimeout(()=>{try{localStorage.setItem(LAYOUT_KEY,JSON.stringify(Object.fromEntries(layoutKeys.map(name=>[name,state[name]]))))}catch{}},300);
+  layoutTimer?.unref?.();
+}
+loadLayout();
+// Spot-crossing alerts for the selected expiry's modeled GEX levels.
+const ALERT_KEY='terminal-level-alerts-v1';
+let levelAlerts=false;try{levelAlerts=localStorage.getItem(ALERT_KEY)==='true'}catch{}
+const alertSide=new Map(),alertAt=new Map();
+function showToast(title,body){
+  const host=document.body;if(!host?.appendChild)return;
+  document.querySelectorAll?.('.level-toast').forEach(item=>item.remove());
+  const toast=document.createElement('div');toast.className='level-toast';toast.setAttribute('role','status');
+  toast.innerHTML=`<strong>${escapeHtml(title)}</strong><span>${escapeHtml(body)}</span>`;
+  host.appendChild(toast);setTimeout(()=>toast.remove(),9000);
+  try{if(document.hidden&&typeof Notification!=='undefined'&&Notification.permission==='granted')new Notification(title,{body,tag:title})}catch{}
+}
+function checkLevelAlerts(){
+  const feed=marketStatus();
+  if(!levelAlerts||!feed?.chain||feed.market!=='open'||!Number.isFinite(SPOT))return;
+  for(const level of gexSnapshot(state.expiry).levels||[]){
+    if(level.tone==='spot'||!Number.isFinite(level.value))continue;
+    const id=`${state.expiry}|${level.tone}`,side=SPOT>=level.value?1:-1,previous=alertSide.get(id);
+    alertSide.set(id,side);
+    if(previous===undefined||previous===side||Date.now()-(alertAt.get(id)||0)<300000)continue;
+    alertAt.set(id,Date.now());
+    showToast(`NIFTY ${side>0?'above':'below'} ${{call:'call wall',put:'put wall',flip:'GEX flip'}[level.tone]||level.label} ${fmt(level.value,0)}`,
+      `Spot ${fmt(SPOT)} · ${state.expiry} · modeled level from the latest chain snapshot`);
+  }
+}
+const getRoute=()=>{const raw=(location.hash||'#/').slice(1);return nav.some(([path])=>path===raw)?raw:'/'};
+const newsController=createNewsController({isActive:()=>getRoute()==='/news'&&!document.hidden,
+  onChange:()=>{if(getRoute()==='/news'&&!document.hidden)render()}});
+const toQuote=(side,strike,expiry)=>optionQuote(side,Number(strike),expiry);
+const k=q=>`${q.expiry}|${q.side}|${q.strike}`;
+const badge=(label,tone)=>`<span class="badge ${tone}"><i></i>${label}</span>`;
+const marketStatusBadge=market=>badge(market==='open'?'Market open':market==='closed'?'Market closed':'Market status unknown',market==='open'?'teal':'neutral');
+const opt=e=>EXPIRIES.map(x=>`<option value="${x}" ${x===e?'selected':''}>${x}</option>`).join('');
+const arrow=icon('arrow',14);
+const quickAnalysis=()=>renderQuickAnalysis({expiry:state.expiry,ce:state.ce,pe:state.pe,arrow});
+const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+const pageHeader=(kicker,title,description,actions='')=>`<div class="page-heading"><div><div class="eyebrow">${kicker}</div><h1>${title}</h1><p>${description}</p></div><div class="page-actions">${actions}</div></div>`;
+const activityLabel=activity=>activity?.history&&activity?.chain?'Filling history and refreshing chain':activity?.history?'Filling chart history':activity?.chain?'Refreshing option chain':'';
+const activityStatus=activity=>{
+  if(!activity)return {label:'Demo data; no background history sync',short:'Demo only',tone:'pending'};
+  const active=activityLabel(activity);
+  if(active)return {label:active,short:'Syncing',tone:'active'};
+  if(activity?.historyError)return {label:`History sync issue: ${activity.historyError}`,short:'Sync issue',tone:'error'};
+  if(activity?.historySyncedAt){
+    const date=new Date(activity.historySyncedAt*1000),day=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'});
+    const current=day.format(date)===day.format(new Date());
+    return {label:`History ${current?'synced':'last synced'} ${date.toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})} IST`,short:current?'Synced':'Last sync',tone:current?'synced':'pending'};
+  }
+  return {label:'History sync pending',short:'Sync pending',tone:'pending'};
+};
+const activityIndicator=activity=>{const status=activityStatus(activity);return `<span class="background-activity ${status.tone}" role="status" aria-live="polite" aria-label="${escapeHtml(status.label)}" title="${escapeHtml(status.label)}"><i></i><span>${status.short}</span></span>`};
+
+function header(){
+  const theme=document.documentElement.dataset.theme;
+  const feed=marketStatus(),mode=dataMode(),priceTime=feed?.lastTick?new Date(feed.lastTick*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
+  const statusLabel=mode==='demo'?'Demo data':mode==='setup'?'FYERS setup':mode==='login'?'Login required':mode==='live'?'Live':mode==='stale'?'Stale':'Offline';
+  const connectAction=mode==='setup'?'<button type="button" class="small-button" data-action="show-fyers-setup">Connect FYERS</button>':mode==='login'?'<a class="small-button" href="/api/auth/start">Connect FYERS</a>':'';
+  return `<header class="topbar"><div class="top-left"><span class="brand-word">Terminal</span><span class="header-rule"></span><span class="underlying-name">NIFTY 50</span><label class="header-expiry"><span class="sr-only">Terminal expiry</span><select data-action="terminal-expiry">${opt(state.expiry)}</select>${icon('chevron',13)}</label></div><div class="top-right"><div class="top-status-group">${activityIndicator(feed?.activity)}<span class="top-status">${marketStatusBadge(feed?.market)}</span><span class="top-status">${badge(navigator.onLine?'Online':'Offline',navigator.onLine?'teal':'neutral')}</span>${connectAction}<span class="status-toggle" title="${feed?.error||statusLabel}">${badge(statusLabel,mode==='live'?'teal':'amber')}</span></div><span class="top-asof">Price ${priceTime} · Chain ${mode==='demo'?'demo':AS_OF}</span><button type="button" class="top-icon-button" data-action="settings" title="Chart settings" aria-label="Chart settings" aria-expanded="${state.settingsOpen}">${icon('settings',18)}</button><button type="button" class="top-icon-button" data-action="theme" title="Toggle theme" aria-label="Toggle theme">${icon(theme==='dark'?'sun':'moon',18)}</button></div></header>`;
+}
+function sidebar(route){const live=!!marketStatus()?.chain;return `<aside class="sidebar"><div class="sidebar-brand" aria-label="Terminal home"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M5 20h7l4-10 5 14 3-7h4" stroke="#07191c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div><nav aria-label="Main navigation">${nav.map(([path,label,ic])=>`<a href="#${path}" class="nav-button ${route===path?'active':''}" aria-label="${label}" title="${label}">${icon(ic,19)}<span>${label}</span></a>`).join('')}</nav><div class="sidebar-bottom"><span class="sidebar-demo" title="${live?'FYERS data':'Demo data'}">${live?'F':'D'}</span></div></aside>`}
+function fyersSetupDialog(){return `<div class="drawer-backdrop" data-action="close-fyers-setup"></div><aside class="detail-drawer fyers-setup-drawer" role="dialog" aria-modal="true" aria-label="Connect FYERS setup"><div class="drawer-head"><div><span class="eyebrow">LOCAL DATA CONNECTION</span><h2>Connect FYERS</h2><p>The collector needs your FYERS app credentials before login can begin.</p></div><button type="button" class="icon-button" data-action="close-fyers-setup" aria-label="Close FYERS setup">${icon('close',18)}</button></div><ol class="setup-steps"><li>In your FYERS developer app, set the redirect URL to <code>http://127.0.0.1:4174/api/auth/callback</code>.</li><li>Stop the running service with Ctrl+C. In the same PowerShell window, set the two variables below and start it again.</li></ol><pre class="setup-command"><code>$env:FYERS_APP_ID = '&lt;your app ID&gt;'
+$env:FYERS_SECRET_ID = '&lt;your secret ID&gt;'
+python server/service.py</code></pre><p class="drawer-note">Reload this page after restarting. The Connect FYERS button will then open FYERS login. Keep your app secret in the local terminal; do not paste it into this page.</p></aside>`}
+function chartSettingsDialog(){return `<div class="settings-backdrop" data-action="close-settings"></div><section class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="chart-settings-title"><div class="settings-dialog-head"><div><span class="eyebrow">CHART PREFERENCES</span><h2 id="chart-settings-title">Chart settings</h2></div><button type="button" class="icon-button" data-action="close-settings" aria-label="Close chart settings">${icon('close',18)}</button></div><label class="settings-row"><input type="checkbox" data-action="chart-grid" ${chartGridEnabled()?'checked':''}><span><strong>Show chart grid</strong><small>Standard price and time grid only. 5-minute and hourly guides stay visible.</small></span></label><label class="settings-row"><input type="checkbox" data-action="volume" ${chartVolumeEnabled()?'checked':''}><span><strong>Show volume</strong><small>Volume bars at the foot of the Futures, CE and PE charts, and V in the crosshair readout. Live minutes use FYERS' cumulative day volume. Spot and VIX have no traded volume.</small></span></label><label class="settings-row"><input type="checkbox" data-action="level-alerts" ${levelAlerts?'checked':''}><span><strong>GEX level alerts</strong><small>Notify when NIFTY spot crosses the selected expiry's call wall, put wall or flip during market hours (at most once per level every 5 minutes).</small></span></label><label class="settings-row profile-strike-setting"><span><strong>Spot profile strike levels</strong><small>Total nearest strikes around the current NIFTY spot price (1–50).</small></span><input type="number" min="1" max="50" step="1" value="${spotProfileSettings().strikeCount}" data-action="profile-strike-count" aria-label="Spot profile strike levels"></label></section>`}
+function shell(route,body){return `${sidebar(route)}<div class="main-shell">${header()}<main class="main-content">${body}</main></div>${state.detail?detailDrawer():''}${state.fyersSetupOpen?fyersSetupDialog():''}${state.indicatorMenu?indicatorSettingsDialog(state.indicatorMenu,state.indicatorDraft):''}${state.settingsOpen?chartSettingsDialog():''}`}
+
+function chartPanel(id,kind,label,subtitle,side='',strike='',compact=false){
+  const timeframe=state.timeframes[id],base=candles(kind,state.expiry,side||'CE',Number(strike)||ATM),points=candles(kind,state.expiry,side||'CE',Number(strike)||ATM,timeframe),last=points.at(-1),pct=last&&base.length?(last.close-base[0].open)/base[0].open*100:null;
+  const available=optionChain(state.expiry),minStrike=available[0].strike,maxStrike=available.at(-1).strike,value=Number(strike);
+  const title=kind==='option'?`<div class="option-title-line"><button type="button" class="strike-step" data-action="step-strike" data-side="${side}" data-step="-1" aria-label="Previous ${side} strike, ${fmt(value-50,0)}" title="Previous strike" ${value<=minStrike?'disabled':''}>${icon('left',14)}</button><strong>${label}</strong><button type="button" class="strike-step" data-action="step-strike" data-side="${side}" data-step="1" aria-label="Next ${side} strike, ${fmt(value+50,0)}" title="Next strike" ${value>=maxStrike?'disabled':''}>${icon('right',14)}</button></div>`:`<strong>${label}</strong>`;
+  const menuOpen=state.timeframeMenu===id,indicatorsOpen=state.indicatorMenu===id;
+  const profile=spotProfileSettings();
+  const profileStatus=id==='spot'?spotProfileStatus():'';
+  const profileControl=id==='spot'?`<label class="spot-profile-control"><span class="sr-only">Spot profile metric</span><select data-action="spot-profile-mode" aria-label="Spot profile metric"><option value="off" ${profile.mode==='off'?'selected':''}>Profile Off</option><option value="oi" ${profile.mode==='oi'?'selected':''}>OI Profile</option><option value="volume" ${profile.mode==='volume'?'selected':''}>Volume Profile</option></select></label>${profile.mode!=='off'&&marketStatus()?.chain?`<label class="spot-profile-control"><span class="sr-only">Profile change baseline</span><select data-action="spot-profile-compare" aria-label="Profile change baseline" title="Brighter bar tips show growth since the baseline; dashed outlines show where a bar has shrunk from. The three largest changes are labelled; hover a bar for exact values.">${Object.entries(PROFILE_COMPARISONS).map(([value,label])=>`<option value="${value}" ${profile.compare===value?'selected':''}>${label}</option>`).join('')}</select></label>`:''}${profileStatus}`:'';
+  const timeframeWidget=`<div class="chart-tools"><div class="timeframe-widget ${menuOpen?'open':''}"><button type="button" class="timeframe-trigger" data-action="toggle-timeframe" data-id="${id}" aria-label="${label} timeframe: ${timeframe}" aria-expanded="${menuOpen}">${timeframe}${icon('chevron',11)}</button>${menuOpen?`<div class="timeframe-menu" role="group" aria-label="${label} timeframe choices">${TIMEFRAMES.map(frame=>`<button type="button" data-action="set-timeframe" data-id="${id}" data-value="${frame}" aria-pressed="${timeframe===frame}" class="${timeframe===frame?'active':''}">${frame==='1D'?'Daily':frame}</button>`).join('')}</div>`:''}</div><div class="indicator-widget ${indicatorsOpen?'open':''}"><button type="button" class="timeframe-trigger indicator-trigger" data-action="toggle-indicators" data-id="${id}" aria-expanded="${indicatorsOpen}">Indicators${activeIndicatorCount(id)?` <span class="indicator-count">${activeIndicatorCount(id)}</span>`:''}</button></div>${profileControl}</div>`;
+  const gexOverlay=id==='spot'&&state.gexOverlay;
+  const loaded=hasLiveCandles(kind,state.expiry,side||'CE',Number(strike)||ATM);
+  const source=!marketStatus()?.chain?'DEMO':loaded?liveHistoryComplete(kind,state.expiry,side||'CE',Number(strike)||ATM)?'FYERS':'FYERS · PARTIAL HISTORY':'FYERS · LOADING HISTORY';
+  return `<section class="chart-panel ${compact?'chart-compact':''} ${kind==='option'?'option-chart':''} ${state.expanded===id?'chart-expanded':''}" aria-label="${label} chart"><div class="chart-heading"><div class="chart-title">${title}<span>${subtitle}</span></div><div class="chart-price"><strong>${last?fmt(last.close):'—'}</strong><span class="${pct===null?'':pct>=0?'positive':'negative'}">${pct===null?'':`${pct>=0?'+':''}${pct.toFixed(2)}%`}</span></div>${id==='spot'?`<button type="button" class="gex-overlay-toggle ${gexOverlay?'active':''}" data-action="toggle-gex-overlay" aria-pressed="${gexOverlay}" title="Show call wall, put wall and gamma flip on NIFTY Spot">GEX</button>`:''}${kind==='option'?`<button type="button" class="chart-icon" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${state.expiry}" aria-label="Details for ${label}" title="Contract details">${icon('info',14)}</button>`:''}<button type="button" class="chart-icon" data-action="expand-chart" data-id="${id}" aria-label="${state.expanded===id?'Restore':'Expand'} ${label} chart" title="${state.expanded===id?'Restore':'Expand'} chart">${icon('expand',14)}</button></div>${timeframeWidget}<div class="chart-study-legend" hidden aria-label="Active indicator values"></div><canvas class="candle-canvas" data-chart-id="${id}" data-kind="${kind}" data-expiry="${state.expiry}" data-side="${side}" data-strike="${strike}" data-timeframe="${timeframe}" data-gex-overlay="${gexOverlay}" aria-label="${label} ${timeframe} candlestick chart"></canvas><button type="button" class="chart-jump-latest" data-action="jump-latest" data-id="${id}" aria-label="Jump to latest ${label} candle" title="Jump to latest candle" hidden>»</button><span class="chart-watermark">${source} · ${timeframe.toUpperCase()}${loaded?` · ${points.length} candles`:''}</span></section>`;
+}
+function spotProfileStatus(){
+  const profile=spotProfileSettings();if(profile.mode==='off')return '';
+  const profileData=spotProfileSnapshot(state.expiry,SPOT,profile);
+  const baseClock=profileData?.baseAt?new Date(profileData.baseAt*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false}):'';
+  const changeNote=baseClock?` · Δ vs ${baseClock}`:profile.compare!=='off'&&!profileData?.demo?' · Δ waiting for a baseline':'';
+  const profileStamp=profileData?.observedAt?new Date(profileData.observedAt*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}):'';
+  return `<span class="spot-profile-status" title="${profileData.available?`${profile.mode==='oi'?'Open interest':'Traded volume'} · ${profile.strikeCount} nearest strikes · ${state.expiry} · ${profileData.demo?'Demo data':`FYERS chain ${profileStamp} IST`}`:`${profile.mode==='oi'?'Open interest':'Volume'} unavailable for ${state.expiry}: ${profileData.reason}`}">${profileData.available?`<i class="profile-ce"></i>CE <i class="profile-pe"></i>PE <span>${profile.strikeCount} · ${profileData.demo?'Demo':`${profileStamp} IST`}${changeNote}</span>`:`Profile unavailable · ${profileData.reason}`}</span>`;
+}
+function compactChain(){
+  const rows=optionChain(state.expiry).filter(r=>Math.abs(r.strike-ATM)<=250);
+  const qcell=q=>`<button type="button" class="quote-grid ${q.side==='CE'?'call-quote':''} ${state[q.side.toLowerCase()]===q.strike?'selected':''}" data-action="select-contract" data-side="${q.side}" data-strike="${q.strike}" title="Show ${q.strike} ${q.side} chart">${q.side==='CE'?`<span>${fmt(q.ask-q.bid)}</span><span class="${q.oiChange>=0?'positive':'negative'}">${short(q.oiChange)}</span><span>${short(q.oi)}</span><b class="${staleQuote(q)?'stale-quote':''}">${fmt(q.ltp)}</b>`:`<b class="${staleQuote(q)?'stale-quote':''}">${fmt(q.ltp)}</b><span>${short(q.oi)}</span><span class="${q.oiChange>=0?'positive':'negative'}">${short(q.oiChange)}</span><span>${fmt(q.ask-q.bid)}</span>`}</button>`;
+  const table=`<div class="chain-table-wrap"><table class="chain-table compact-table"><thead><tr><th colspan="4" class="ce-heading">CALLS · CE</th><th class="strike-heading">STRIKE</th><th colspan="4" class="pe-heading">PUTS · PE</th></tr><tr class="sub-head"><th>SPR</th><th>ΔOI</th><th>OI</th><th>LTP</th><th></th><th>LTP</th><th>OI</th><th>ΔOI</th><th>SPR</th></tr></thead><tbody>${rows.map(r=>`<tr class="${r.strike===ATM?'atm-row':''}"><td colspan="4" class="quote-td">${qcell(r.ce)}</td><td class="strike-cell">${fmt(r.strike,0)} ${r.strike===ATM?'<em>ATM</em>':''}</td><td colspan="4" class="quote-td">${qcell(r.pe)}</td></tr>`).join('')}</tbody></table></div>`;
+  const compare=state.pinned.length?`<div class="compare-list">${state.pinned.map(key=>{const [expiry,side,strike]=key.split('|'),q=toQuote(side,strike,expiry);return `<div class="compare-row"><button type="button" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}"><b>${fmt(Number(strike),0)} ${side}</b><span>${expiry}</span></button><strong>₹${fmt(q.ltp)}</strong><span>${q.iv}% IV</span><button type="button" data-action="pin" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}" aria-label="Unpin ${strike} ${side}">${icon('close',14)}</button></div>`}).join('')}</div>`:`<div class="mini-empty">${icon('pin',20)}<span>Pin contracts from the detail drawer to compare them here.</span></div>`;
+  return `<section class="panel chain-panel"><div class="panel-header"><div><span class="eyebrow">NIFTY · ${state.expiry}</span><h2>Option chain</h2></div><div class="panel-actions"><span class="chain-asof">${marketStatus()?.chain?'FYERS · '+AS_OF:'DEMO SNAPSHOT'}</span><button class="small-button" type="button" data-action="reset-atm">${icon('cross',14)} ATM</button><a class="text-link" href="#/option-chain">Full chain ${arrow}</a></div></div><div class="tab-bar"><button type="button" data-action="chain-tab" data-value="chain" class="${state.chainTab==='chain'?'active':''}">Chain</button><button type="button" data-action="chain-tab" data-value="compare" class="${state.chainTab==='compare'?'active':''}">Compare ${state.pinned.length?`(${state.pinned.length})`:''}</button></div>${state.chainTab==='chain'?table:compare}</section>`;
+}
+const orderedGexLevels=levels=>[...levels].sort((a,b)=>b.value-a.value);
+const gexExposureFormat=new Intl.NumberFormat('en-IN',{notation:'compact',maximumFractionDigits:2});
+function gexExposureMetrics(profile){
+  const totals=profile.reduce((sum,point)=>{sum.call+=point.call;sum.put+=point.put;sum.net+=point.net;return sum},{call:0,put:0,net:0});
+  const gross=Math.abs(totals.call)+Math.abs(totals.put);
+  const ratioPercent=gross>0?Math.min(100,Math.abs(totals.net)/gross*100):null;
+  return {net:totals.net,ratioPercent,netLabel:gexExposureFormat.format(totals.net),
+    ratioLabel:ratioPercent===null?'—':ratioPercent>0&&ratioPercent<.1?'&lt;0.1%':`${ratioPercent.toFixed(1)}%`};
+}
+const gexMetricHistory=new Map();
+const gexSessionDate=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'});
+function trackGexSnapshot(expiry){
+  const feed=marketStatus(),chain=feed?.chains?.[expiry]||(feed?.chain?.expiry===expiry?feed.chain:null);
+  const observedAt=Number(chain?.observedAt),profile=chain?.gex?.profile;
+  if(!Number.isFinite(observedAt)||observedAt<=0||!Array.isArray(profile)||!profile.length)return null;
+  const prior=gexMetricHistory.get(expiry);
+  if(prior?.observedAt===observedAt&&prior.profile===profile)return prior;
+  const sameDay=prior&&gexSessionDate.format(new Date(prior.observedAt*1000))===gexSessionDate.format(new Date(observedAt*1000));
+  const previous=prior?.observedAt===observedAt?prior.previous:prior&&observedAt>prior.observedAt&&sameDay?prior.metrics:null;
+  const next={observedAt,profile,metrics:gexExposureMetrics(profile),previous};
+  gexMetricHistory.set(expiry,next);
+  return next;
+}
+function gexMetricDirection(current,previous,currentLabel,previousLabel){
+  if(!Number.isFinite(current)||!Number.isFinite(previous))return '';
+  if(currentLabel===previousLabel)return 'flat';
+  return current>previous?'up':'down';
+}
+function miniGexMetrics(profile,history){
+  const {net,netLabel,ratioPercent,ratioLabel}=history?.metrics||gexExposureMetrics(profile);
+  const previous=history?.previous;
+  const netDirection=gexMetricDirection(net,previous?.net,netLabel,previous?.netLabel);
+  const ratioDirection=gexMetricDirection(ratioPercent,previous?.ratioPercent,ratioLabel,previous?.ratioLabel);
+  const pill=(label,value,direction,description,priorValue,valueClass='')=>{
+    const change=direction==='up'?'increased':direction==='down'?'decreased':direction==='flat'?'unchanged':'awaiting a previous chain snapshot';
+    const title=escapeHtml(`${description}. ${change}${priorValue?` from ${priorValue}`:''}.`);
+    return `<span class="gex-metric-pill ${direction||'pending'}" title="${title}"><span><small>${label}</small><b${valueClass?` class="${valueClass}"`:''}>${value}</b></span>${direction?`<i aria-hidden="true">${direction==='up'?'↑':direction==='down'?'↓':'→'}</i><span class="sr-only">${change}</span>`:''}</span>`;
+  };
+  return `<div class="gex-header-metrics">${pill('NET',`${net>0?'+':''}${netLabel}`,netDirection,'Modeled net GEX across this expiry',previous?.netLabel,net>=0?'positive':'negative')}${pill('RATIO',ratioLabel,ratioDirection,'Net-to-gross ratio = |Net GEX| / (|Call GEX| + |Put GEX|)',previous?.ratioLabel)}</div>`;
+}
+function gexStructureSummary(levels){
+  const spot=levels.find(l=>l.tone==='spot'),flip=levels.find(l=>l.tone==='flip'),call=levels.find(l=>l.tone==='call'),put=levels.find(l=>l.tone==='put');
+  if(!spot||!call||!put)return 'Gamma exposure is unavailable for this snapshot.';
+  if(!flip)return `No modeled flip within the sampled strikes. Spot is closer to the ${Math.abs(spot.value-call.value)<Math.abs(spot.value-put.value)?'call':'put'} wall.`;
+  const gap=Math.abs(spot.value-flip.value),nearest=Math.abs(spot.value-call.value)<Math.abs(spot.value-put.value)?'call wall':'put wall';
+  const position=spot.value>=flip.value?'above':'below',regime=spot.value>=flip.value?'positive':'negative';
+  return `Spot is ${position} the flip by ${fmt(gap,0)} pts; the ${nearest} is closer. The estimated model places spot on the ${regime}-gamma side.`;
+}
+function miniGex(){
+  const {levels:rawLevels,profile,method}=gexSnapshot(state.expiry),levels=orderedGexLevels(rawLevels);
+  if(!profile?.length)return `<section class="panel gex-panel"><div class="panel-header"><div><span class="eyebrow">${state.expiry}</span><h2>GEX levels</h2></div><a href="#/gex" class="icon-link" aria-label="Open GEX page">${arrow}</a></div><p class="gex-structure-summary">${method||'Waiting for a complete chain snapshot with Greeks.'}</p></section>`;
+  const metricHistory=trackGexSnapshot(state.expiry);
+  const visible=compactGexProfile(profile,levels,marketStatus()?.chains?.[state.expiry]?.rows);
+  const chart=visible.length?bars(visible.map(p=>({label:fmt(p.strike,0),strike:p.strike,value:p.net})),680,80,levels,true):'<span class="gex-empty">No strikes with usable IV and gamma exposure.</span>';
+  return `<section class="panel gex-panel"><div class="panel-header"><div class="gex-header-title"><span class="eyebrow">${marketStatus()?.chains?.[state.expiry]?'ESTIMATED':'DEMO'} · ${state.expiry}</span><h2>GEX levels</h2></div><div class="gex-header-actions">${miniGexMetrics(profile,metricHistory)}<a href="#/gex" class="icon-link" aria-label="Open GEX page">${arrow}</a></div></div><div class="gex-levels">${levels.map(l=>`<div class="gex-level ${l.tone}"><span>${l.label}</span><b>${fmt(l.value,l.tone==='spot'?2:0)}</b></div>`).join('')}</div><div class="mini-gex-profile">${chart}</div><p class="gex-structure-summary">${gexStructureSummary(levels)}</p><p class="panel-foot">${marketStatus()?.chains?.[state.expiry]?`Chain ${AS_OF} · ${visible.length} of ${profile.length} strikes plotted`:'Illustrative exposure'}</p></section>`;
+}
+function lowerPanels(){const narrow=window.innerWidth<1500;const shares=narrow?state.splitNarrow:state.split;const cols=narrow?`${shares[0]}fr 6px ${shares[1]}fr`:`${shares[0]}fr 6px ${shares[1]}fr 6px ${shares[2]}fr`;return `<div class="lower-row ${narrow?'narrow':''}" style="grid-template-columns:${cols}">${compactChain()}<div class="split-handle" data-split="0" role="separator" aria-label="Resize lower panels" tabindex="0"></div>${narrow?`<div class="insight-wrap"><div class="insight-tab-bar"><button type="button" data-action="insight-tab" data-value="quick" class="${state.insightTab==='quick'?'active':''}">Quick analysis</button><button type="button" data-action="insight-tab" data-value="gex" class="${state.insightTab==='gex'?'active':''}">GEX</button></div>${state.insightTab==='quick'?quickAnalysis():miniGex()}</div>`:`${miniGex()}<div class="split-handle" data-split="1" role="separator" aria-label="Resize lower panels" tabindex="0"></div>${quickAnalysis()}`}</div>`}
+function chartDivider(index,labels,group='chartColumns'){return `<div class="chart-split-handle col-split" data-chart-split="${group}" data-index="${index}" role="separator" aria-orientation="vertical" aria-label="Resize ${labels}" tabindex="0"></div>`}
+function terminalCharts(){
+  if(state.scalperMode){const shares=state.scalperColumns;return `<div class="chart-grid scalper-grid" style="grid-template-columns:minmax(0,${shares[0]}fr) 6px minmax(0,${shares[1]}fr) 6px minmax(0,${shares[2]}fr)">${chartPanel('ce','option',`${fmt(state.ce,0)} CE`,`${state.expiry} · Call premium`,'CE',state.ce)}${chartDivider(0,'CE and Spot charts','scalperColumns')}${chartPanel('spot','spot','NIFTY Spot','NIFTY 50 index')}${chartDivider(1,'Spot and PE charts','scalperColumns')}${chartPanel('pe','option',`${fmt(state.pe,0)} PE`,`${state.expiry} · Put premium`,'PE',state.pe)}</div>`}
+  const shares=state.chartColumns;return `<div class="chart-grid" style="grid-template-columns:minmax(0,${shares[0]}fr) 6px minmax(0,${shares[1]}fr) 6px minmax(0,${shares[2]}fr)">${chartPanel('future','future','NIFTY Futures','Near month · NSE')}${chartDivider(0,'Futures and Spot charts')}<div class="chart-stack spot-stack" style="grid-template-rows:minmax(0,${state.spotRows[0]}fr) 6px minmax(0,${state.spotRows[1]}fr)">${chartPanel('spot','spot','NIFTY Spot','NIFTY 50 index')}<div class="chart-split-handle row-split" data-chart-split="spotRows" data-index="0" role="separator" aria-orientation="horizontal" aria-label="Resize Spot and VIX charts" tabindex="0"></div>${chartPanel('vix','vix','India VIX','Volatility index','', '',true)}</div>${chartDivider(1,'Spot and Options charts')}<div class="chart-stack option-stack" style="grid-template-rows:minmax(0,${state.optionRows[0]}fr) 6px minmax(0,${state.optionRows[1]}fr)">${chartPanel('ce','option',`${fmt(state.ce,0)} CE`,`${state.expiry} · Call premium`,'CE',state.ce,true)}<div class="chart-split-handle row-split" data-chart-split="optionRows" data-index="0" role="separator" aria-orientation="horizontal" aria-label="Resize CE and PE charts" tabindex="0"></div>${chartPanel('pe','option',`${fmt(state.pe,0)} PE`,`${state.expiry} · Put premium`,'PE',state.pe,true)}</div></div>`;
+}
+function breadthWidget(){return renderBreadthWidget(marketStatus()?.breadth,marketStatus()?.market)}
+function refreshBreadthUi(){const widget=document.querySelector('.breadth-widget');if(!widget)return;const html=breadthWidget();if(widget.__html!==html){widget.outerHTML=html;const fresh=document.querySelector('.breadth-widget');if(fresh)fresh.__html=html}}
+function terminal(){const chartMin=window.innerWidth<1500?310:350,lowerMin=window.innerWidth<1500?270:305,futureReady=!marketStatus()?.chain||!!marketStatus()?.quotes?.[marketStatus()?.futureSymbol],chainFuture=marketStatus()?.chain?.future;return `<div class="terminal-page ${state.chartsOnly?'charts-only':''}" style="grid-template-rows:${state.chartsOnly?'48px minmax(0,1fr)':`48px minmax(${chartMin}px,${state.layoutRows[0]}fr) 6px minmax(${lowerMin}px,${state.layoutRows[1]}fr)`}"><div class="market-strip"><div class="strip-context"><span class="eyebrow">MARKET WORKSPACE</span><strong>NIFTY intraday</strong><span class="strip-rule"></span><span>Spot <b>${fmt(SPOT)}</b></span><span>Futures <b ${!futureReady&&chainFuture?'title="From the FYERS chain snapshot; live futures quote unavailable"':''}>${futureReady?fmt(FUTURE):chainFuture?fmt(chainFuture):'—'}</b></span><span>Basis <b class="positive">${futureReady?`${FUTURE-SPOT>=0?'+':''}${fmt(FUTURE-SPOT)}`:chainFuture?`${chainFuture-SPOT>=0?'+':''}${fmt(chainFuture-SPOT)}`:'—'}</b></span></div>${breadthWidget()}<div class="strip-actions"><button type="button" class="small-button" data-action="reset-chart-panes">Reset panes</button><button type="button" class="small-button" data-action="toggle-charts-only" aria-pressed="${state.chartsOnly}">${state.chartsOnly?'Show Panels':'Expand Charts'}</button><label class="scalper-toggle"><input type="checkbox" data-action="scalper-mode" ${state.scalperMode?'checked':''}><span>Scalper Mode</span></label><button type="button" class="small-button" data-action="reset-atm">${icon('cross',14)} Reset ATM</button></div></div>${terminalCharts()}${state.chartsOnly?'':`<div class="layout-split-handle" role="separator" aria-orientation="horizontal" aria-label="Resize chart workspace and option panels" tabindex="0"></div>${lowerPanels()}`}</div>`}
+
+function detailDrawer(){const q=state.detail;if(!q)return '';const current=toQuote(q.side,q.strike,q.expiry),pinned=state.pinned.includes(k(q)),live=!!marketStatus()?.chains?.[q.expiry];return `<div class="drawer-backdrop" data-action="close-detail"></div><aside class="detail-drawer" role="dialog" aria-modal="true" aria-label="Contract details"><div class="drawer-head"><div><span class="eyebrow">CONTRACT DETAILS · ${live?'FYERS':'DEMO'}</span><h2>NIFTY ${fmt(q.strike,0)} ${q.side}</h2><p>${q.expiry} · ${live?'Chain '+AS_OF:'Intraday snapshot'}</p></div><button type="button" class="icon-button" data-action="close-detail" aria-label="Close details">${icon('close',18)}</button></div><div class="drawer-price">₹${fmt(current.ltp)} <span>last traded</span></div><div class="detail-grid">${[['Bid',`₹${fmt(current.bid)}`],['Ask',`₹${fmt(current.ask)}`],['Spread',`₹${fmt(current.ask-current.bid)}`],['Volume',fmt(current.volume,0)],['Open interest',fmt(current.oi,0)],['OI change',fmt(current.oiChange,0)],['Implied vol.',`${current.iv}%`],['Delta',String(current.delta)],['Theta',String(current.theta)],['Lot size',live?'See contract master':'Demo']].map(([a,b])=>`<div><span>${a}</span><b>${b}</b></div>`).join('')}</div><button type="button" class="primary-button" data-action="pin" data-side="${q.side}" data-strike="${q.strike}" data-expiry="${q.expiry}">${icon('pin',16)} ${pinned?'Remove from comparison':'Pin to comparison'}</button><p class="drawer-note">${live?'OI and Greeks reflect the latest chain snapshot.':'Illustrative quotes and greeks.'} No orders can be placed from this terminal.</p></aside>`}
+
+function detailedChain(){
+  const draft=state.draft['/option-chain'],allRows=optionChain(draft.expiry),count=state.chainRange,draftAtm=marketStatus()?.chains?.[draft.expiry]?.atm||ATM,rows=count==='full'?allRows:allRows.filter(r=>Math.abs(r.strike-draftAtm)<=((count-1)/2)*50);
+  const metrics=analysisSnapshot(draft.expiry);
+  const head=pageHeader('DETAILED CONTRACT VIEW','Option chain','Strike-by-strike NIFTY quotes, positioning and implied volatility.',`<label class="field-select">RANGE <select data-action="chain-range">${[11,21,41,'full'].map(n=>`<option value="${n}" ${count===n?'selected':''}>${n==='full'?'Full':n+' strikes'}</option>`).join('')}</select></label><label class="field-select">EXPIRY <select data-action="draft-expiry" data-page="/option-chain">${opt(draft.expiry)}</select>${icon('chevron',14)}</label><button type="button" class="primary-button" data-action="apply-chain">Use on Terminal ${arrow}</button>`);
+  const summary=`<div class="summary-strip"><div><span>UNDERLYING</span><b>${fmt(SPOT)}</b><small>NIFTY 50 · ${marketStatus()?.chain?'FYERS':'DEMO'}</small></div><div><span>SELECTED CE</span><b>${fmt(draft.ce,0)}</b><small>₹${fmt(optionQuote('CE',draft.ce,draft.expiry).ltp)} LTP</small></div><div><span>SELECTED PE</span><b>${fmt(draft.pe,0)}</b><small>₹${fmt(optionQuote('PE',draft.pe,draft.expiry).ltp)} LTP</small></div><div><span>OI PCR</span><b>${metrics[3].value}</b><small>Selected expiry · ${marketStatus()?.chains?.[draft.expiry]?'FYERS':'demo'}</small></div><div><span>ATM IV</span><b>${metrics[0].value}</b><small>${marketStatus()?.chains?.[draft.expiry]?'FYERS chain':'Illustrative'}</small></div></div>`;
+  const sideCells=(q,selected)=>`<td class="heat-cell ${selected?'cell-selected':''}" style="--heat:${Math.min(.23,q.oi/400000*.23)}"><button type="button" data-action="draft-contract" data-side="${q.side}" data-strike="${q.strike}" class="${staleQuote(q)?'stale-quote':''}" ${staleQuote(q)?`title="${staleQuote(q)}"`:''}>${fmt(q.ltp)}</button></td><td>${fmt(q.bid)}</td><td>${fmt(q.ask)}</td><td class="heat-cell" style="--heat:${Math.min(.23,q.oi/400000*.23)}">${short(q.oi)}</td><td class="${q.oiChange>=0?'positive':'negative'}">${short(q.oiChange)}${buildUpTag(q)}</td><td>${short(q.volume)}</td><td>${q.iv}%</td><td><button type="button" class="row-detail" data-action="show-detail" data-side="${q.side}" data-strike="${q.strike}" data-expiry="${draft.expiry}" aria-label="Details for ${q.strike} ${q.side}">${icon('info',14)}</button></td>`;
+  return `<div class="detail-page chain-detail-page">${head}${summary}<section class="panel detail-table-panel"><div class="detail-panel-head"><div><h2>Full option chain</h2><p>OI intensity is shaded; select a quote, then apply it to the Terminal. Dimmed LTPs are stale (no trades today, or last trade outside the current bid/ask). ΔOI tags: LB long build-up, SB short build-up, SC short covering, LU long unwinding (premium and OI versus the previous close, from the chain snapshot).</p></div><span class="demo-pill">${rows.length} STRIKES · ${marketStatus()?.chains?.[draft.expiry]?'FYERS':'DEMO'}</span></div><div class="full-chain-scroll"><table class="full-chain-table"><thead><tr><th colspan="8" class="ce-heading">CALLS · CE</th><th class="strike-heading">STRIKE</th><th colspan="8" class="pe-heading">PUTS · PE</th></tr><tr><th>LTP</th><th>BID</th><th>ASK</th><th>OI</th><th>ΔOI</th><th>VOL</th><th>IV</th><th></th><th></th><th>LTP</th><th>BID</th><th>ASK</th><th>OI</th><th>ΔOI</th><th>VOL</th><th>IV</th><th></th></tr></thead><tbody>${rows.map(r=>`<tr class="${r.strike===draftAtm?'atm-row':''}">${sideCells(r.ce,draft.ce===r.strike)}<td class="strike-cell">${fmt(r.strike,0)} ${r.strike===draftAtm?'<em>ATM</em>':''}</td>${sideCells(r.pe,draft.pe===r.strike)}</tr>`).join('')}</tbody></table></div></section></div>`;
+}
+
+function combinedGexSnapshots(snapshots,reference){
+  const usable=snapshots.filter(s=>s.profile?.length);
+  if(!usable.length)return {profile:[],curve:[],levels:[],method:'No expiry has usable gamma and OI data.'};
+  const withCurve=usable.filter(s=>s.curve?.length);
+  const byStrike=new Map();
+  for(const snapshot of usable)for(const point of snapshot.profile){
+    const sum=byStrike.get(point.strike)||{strike:point.strike,call:0,put:0,net:0};
+    sum.call+=point.call;sum.put+=point.put;sum.net+=point.net;byStrike.set(point.strike,sum)
+  }
+  const profile=[...byStrike.values()].sort((a,b)=>a.strike-b.strike);
+  const lower=withCurve.length?Math.max(...withCurve.map(s=>s.curve[0].spot)):Infinity;
+  const upper=withCurve.length?Math.min(...withCurve.map(s=>s.curve.at(-1).spot)):-Infinity;
+  const base=(reference.curve?.length?reference.curve:withCurve[0]?.curve||[]).filter(p=>p.spot>=lower&&p.spot<=upper);
+  const nearest=(curve,spot)=>curve.reduce((best,p)=>Math.abs(p.spot-spot)<Math.abs(best.spot-spot)?p:best,curve[0]).net;
+  const curve=base.map(p=>({spot:p.spot,net:withCurve.reduce((sum,s)=>sum+nearest(s.curve,p.spot),0)}));
+  const spot=reference.levels?.find(l=>l.tone==='spot')?.value||SPOT;
+  const call=profile.reduce((best,p)=>p.call>best.call?p:best,profile[0]).strike;
+  const put=profile.reduce((best,p)=>p.put<best.put?p:best,profile[0]).strike;
+  const crossings=[];
+  for(let i=1;i<curve.length;i++){const a=curve[i-1],b=curve[i];if(a.net===0||a.net*b.net<0)crossings.push(a.net===0?a.spot:a.spot+(b.spot-a.spot)*Math.abs(a.net)/(Math.abs(a.net)+Math.abs(b.net)))}
+  const flip=crossings.length?crossings.reduce((best,x)=>Math.abs(x-spot)<Math.abs(best-spot)?x:best):withCurve.length?null:reference.levels?.find(l=>l.tone==='flip')?.value||null;
+  const levels=[{label:'CALL WALL',value:call,tone:'call'},{label:'SPOT',value:spot,tone:'spot'},...(flip===null?[]:[{label:'GEX FLIP',value:flip,tone:'flip'}]),{label:'PUT WALL',value:put,tone:'put'}];
+  return {profile,curve,levels,flip,method:withCurve.length?`Estimated sum across ${withCurve.length} expiries. Call gamma × OI is positive and put gamma × OI negative; each expiry is modeled with constant IV and zero interest. Dealer positioning is unknown.`:`Illustrative sum across ${usable.length} demo expiries.`};
+}
+const gexSessionCache = new Map();
+async function loadGexSession() {
+  if (getRoute() !== '/gex' || !marketStatus()?.chain) return;
+  const expiry = state.draft['/gex'].expiry;
+  const observedAt = marketStatus()?.chains?.[expiry]?.observedAt;
+  if (!observedAt) return;
+  const cached = gexSessionCache.get(expiry);
+  if (cached?.observedAt === observedAt || cached?.loading === observedAt) return;
+  gexSessionCache.set(expiry, {...cached, loading: observedAt});
+  try {
+    const response = await fetch(`/api/gex-session?${new URLSearchParams({expiry})}`);
+    if (!response.ok) throw new Error(`Session history request failed (${response.status})`);
+    const data = await response.json();
+    if (gexSessionCache.get(expiry)?.loading !== observedAt) return;
+    gexSessionCache.set(expiry, {observedAt: data.observedAt, points: data.points,
+      sessionStart: data.sessionStart, sessionEnd: data.sessionEnd});
+  } catch (error) {
+    gexSessionCache.set(expiry, {observedAt, points: cached?.points || [], error: error.message});
+  }
+  if (getRoute() === '/gex' && state.draft['/gex'].expiry === expiry) render();
+}
+function gexSessionPanel(title, eyebrow, chart, legend, note) {
+  return `<section class="panel feature-panel gex-session-panel"><div class="feature-head"><div><span class="eyebrow">${eyebrow}</span><h2>${title}</h2></div><span class="legend">${legend}</span></div><div class="feature-chart">${chart || '<div class="gex-session-empty">No saved GEX snapshots for this session yet.</div>'}</div><p class="panel-note">${note}</p></section>`;
+}
+function detailedGex(){
+  const draft=state.draft['/gex'],selected=gexSnapshot(draft.expiry),all=EXPIRIES.map(gexSnapshot),one=draft.scope==='all'?combinedGexSnapshots(all,selected):selected,profile=one.profile||[];
+  const chainRows=draft.scope==='all'?Object.values(marketStatus()?.chains||{}).flatMap(chain=>chain.rows||[]):marketStatus()?.chains?.[draft.expiry]?.rows;
+  const visibleProfile=displayGexProfile(profile,chainRows);
+  const levels=orderedGexLevels(one.levels);
+  const head=pageHeader('POSITIONING MODEL','Gamma exposure','Inspect the modeled gamma profile and the levels around spot.',`<div class="segmented"><button type="button" data-action="gex-scope" data-value="single" class="${draft.scope==='single'?'active':''}">Selected expiry</button><button type="button" data-action="gex-scope" data-value="all" class="${draft.scope==='all'?'active':''}">Several expiries</button></div><label class="field-select">EXPIRY <select data-action="draft-expiry" data-page="/gex">${opt(draft.expiry)}</select>${icon('chevron',14)}</label><button type="button" class="primary-button" data-action="apply-gex">Use on Terminal ${arrow}</button>`);
+  if(!visibleProfile.length)return `<div class="detail-page gex-detail-page">${head}<section class="panel method-card"><h2>GEX unavailable</h2><p>${profile.length?'No strikes with usable IV and gamma exposure.':one.method||'Waiting for a complete FYERS chain snapshot with Greeks.'}</p></section></div>`;
+  const plotted=trimGexProfile(visibleProfile,one.levels);
+  const barValues=plotted.map(p=>({label:fmt(p.strike,0),strike:p.strike,value:p.net}));
+  const demoCurve=Array.from({length:31},(_,i)=>{const spot=25050+i*30;return {spot,net:Math.tanh((spot-(levels.find(l=>l.tone==='flip')?.value||25370))/170)*42+Math.sin(i*.46)*4}});
+  const curve=one.curve?.length?one.curve:marketStatus()?.chain?[]:demoCurve;
+  const flip=one.flip??levels.find(l=>l.tone==='flip')?.value??null;
+  const curveWidth=Math.max(320,window.innerWidth<1100?window.innerWidth-110:Math.round((window.innerWidth-140)/2.1)-30);
+  const modeled=gammaCurveChart(curve,{flip,spot:levels.find(l=>l.tone==='spot')?.value,width:curveWidth});
+  // List High and Low in the order they appear on the curve, left to right.
+  const extremaItems=modeled.high?[['high','High',modeled.high],['low','Low',modeled.low]].sort((a,b)=>a[2].spot-b[2].spot):[];
+  const extrema=extremaItems.length?`<div class="gex-extrema">${extremaItems.map(([tone,label,point])=>`<span class="${tone}">${label} <b>${fmt(point.spot,1)}</b> <small>${gexExposureFormat.format(point.net)}</small></span>`).join('')}</div>`:'';
+  const spot=levels.find(l=>l.tone==='spot')?.value;
+  const {net,ratioPercent,ratioLabel,netLabel}=gexExposureMetrics(profile);
+  const displayPercent=ratioPercent===null?null:Math.round(ratioPercent*10)/10;
+  const ratioInterpretation=displayPercent===null?'No modeled exposure':displayPercent<10?'Very high modeled cancellation':displayPercent<25?'Substantial modeled cancellation':displayPercent<50?'Moderate modeled cancellation':displayPercent<75?'One side dominates modeled exposure':'Very little modeled cancellation';
+  const flipDistance=Number.isFinite(spot)&&Number.isFinite(flip)?`${fmt(Math.abs(spot-flip),1)} pts ${spot>=flip?'above':'below'}`:'No flip sampled';
+  const metrics=`<div class="gex-key-metrics"><div><span>MODELED NET GEX</span><b class="${net>=0?'positive':'negative'}" title="${fmt(net,2)}">${netLabel}</b><small>Sum across displayed strikes</small></div><div><span>NET-TO-GROSS RATIO</span><b title="|Net GEX| / (|Call GEX| + |Put GEX|)">${ratioLabel}</b><small>${ratioInterpretation}${ratioPercent===null?'':' · illustrative band'}</small></div><div><span>SPOT FROM FLIP</span><b>${flipDistance}</b><small>Current modeled zero crossing</small></div></div>`;
+  const cached=gexSessionCache.get(draft.expiry),points=cached?.points||[];
+  const status=cached?.error?`Session history unavailable: ${escapeHtml(cached.error)}`:cached?.loading?'Loading saved chain snapshots…':points.length?`${points.length} saved snapshots · ${new Date(points[0].time*1000).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric'})} · ${new Date(points[0].time*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})}–${new Date(points.at(-1).time*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})} IST`:'Waiting for saved FYERS chain snapshots.';
+  const sessionNote=`${status} Plots use ${draft.expiry} snapshots at the collector's chain refresh times. Gaps stay open; no historical levels are inferred between missing snapshots.`;
+  const levelsLegend='<i style="background:#39bea3"></i> Call wall <i style="background:#e07883"></i> Put wall <i style="background:#77b8e7"></i> Spot <i style="background:#e6b766"></i> Flip';
+  const exposureLegend='<i style="background:#5ccfc1"></i> Net <i style="background:#39bea3"></i> Call <i style="background:#e07883"></i> Put';
+  const sessionRange={sessionStart:cached?.sessionStart,sessionEnd:cached?.sessionEnd,
+    width:Math.max(340,window.innerWidth-(window.innerWidth<850?80:140))};
+  const levelHistory=metrics+gexSessionPanel('Walls, spot and flip through the session','SAVED CHAIN SNAPSHOTS',gexSessionChart(points,['callWall','putWall','spot','flip'],sessionRange),levelsLegend,sessionNote);
+  const exposureHistory=gexSessionPanel('Gamma exposure through the session','SAVED CHAIN SNAPSHOTS',gexSessionChart(points,['netGex','callGex','putGex'],{...sessionRange,exposure:true}),exposureLegend,`${status} Call GEX is positive, put GEX negative, and net GEX is their sum. These are modeled exposures, not observed dealer positions.`);
+  return `<div class="detail-page gex-detail-page">${head}<div class="gex-summary-cards">${levels.map(l=>`<div class="panel level-card ${l.tone}"><span>${l.label}</span><b>${fmt(l.value,l.tone==='spot'?2:0)}</b><small>${l.tone==='spot'?'Reference price':draft.scope==='all'?'Combined expiries · modeled':'Selected expiry · modeled'}</small></div>`).join('')}</div><div class="gex-detail-grid"><section class="panel feature-panel"><div class="feature-head"><div><span class="eyebrow">STRIKE DISTRIBUTION</span><h2>Gamma by strike</h2></div><span class="legend"><i class="legend-plus"></i> Positive <i class="legend-minus"></i> Negative</span></div><div class="feature-chart">${bars(barValues,740,310,levels)}</div><p class="panel-note">${draft.scope==='all'?'Estimated sum across displayed expiries.':(marketStatus()?.chains?.[draft.expiry]?'Estimated profile for ':'Illustrative profile for ')+draft.expiry+'.'} ${plotted.length} of ${profile.length} strikes plotted (strikes with usable IV, trimmed where exposure is under 2% of the largest strike). Colored vertical markers show the call wall, spot, flip and put wall for the displayed scope. Bars show modeled net exposure, not observed dealer inventory.</p></section><section class="panel feature-panel"><div class="feature-head"><div><span class="eyebrow">HYPOTHETICAL SPOT</span><h2>Gamma flip curve</h2></div></div><div class="feature-chart">${modeled.svg||'<div class="gex-session-empty">No modeled curve for this expiry range.</div>'}</div>${extrema}<p class="panel-note">${flip===null?'No flip in sampled range.':'The zero crossing is a model estimate; it shifts with expiry scope and assumptions.'} High and low mark the highest and lowest modeled net exposure on the sampled price curve.</p></section></div><div class="gex-session-stack">${levelHistory}${exposureHistory}</div><div class="method-card panel"><div>${icon('info',18)}<strong>About this ${marketStatus()?.chains?.[draft.expiry]?'estimate':'demo model'}</strong></div><p>${marketStatus()?.chains?.[draft.expiry]?one.method+' Source: FYERS option chain at '+AS_OF+'. Coverage: '+one.profile.length+' sampled strikes, '+visibleProfile.length+' plotted; scope '+(draft.scope==='all'?'all available expiries':draft.expiry)+'.':'Public open interest does not identify who holds each side of a contract. These GEX levels are illustrative demo values.'} The ratio bands describe modeled call/put offset only. A low ratio can still conceal large exposure at individual strikes. These bands are illustrative, not validated trading thresholds or a measure of dealer hedging strength.</p></div></div>`;
+}
+function detailedAnalytics(){
+  const draft=state.draft['/analytics'],rows=optionChain(draft.expiry),ce=candles('option',draft.expiry,'CE',state.ce),pe=candles('option',draft.expiry,'PE',state.pe),spot=candles('spot');
+  const live=!!marketStatus()?.chain,historyReady=!live||[spot,ce,pe].every(series=>series.length>0);
+  const metrics=analysisSnapshot(draft.expiry),performance=a=>a.length?(a.at(-1).close/a[0].close-1)*100:0,changeText=v=>`${v>=0?'+':'−'}${Math.abs(v).toFixed(2)}%`,changeClass=v=>v>=0?'positive':'negative';
+  const spotChange=performance(spot),ceChange=performance(ce),peChange=performance(pe);
+  const normalize=a=>a.map(p=>p.close/a[0].close*100);
+  const response=historyReady?multiLine([{name:'NIFTY',values:normalize(spot),color:'#69aee5'},{name:'CE',values:normalize(ce),color:'#34bfa4'},{name:'PE',values:normalize(pe),color:'#e17884'}],680,270):'<div class="mini-empty">Loading FYERS candle history for the selected contracts.</div>';
+  const callIv=rows.map(r=>r.ce.iv),putIv=rows.map(r=>r.pe.iv),skew=multiLine([{name:'Call IV',values:callIv,color:'#34bfa4'},{name:'Put IV',values:putIv,color:'#e17884'}],580,250);
+  const trend=chainTrend(draft.expiry),pcr=trend.length?trend.map(x=>x.pcr||0):dataMode()==='demo'?Array.from({length:30},(_,i)=>.82+i*.004+Math.sin(i*.67)*.035):[],oi=trend.length?trend.map(x=>x.nearOi):dataMode()==='demo'?Array.from({length:30},(_,i)=>50+i*.9+Math.cos(i*.45)*4):[];
+  const head=pageHeader('INTRADAY CONTEXT','Analytics','Premium response, volatility and positioning in one view.',`<label class="field-select">EXPIRY <select data-action="draft-expiry" data-page="/analytics">${opt(draft.expiry)}</select>${icon('chevron',14)}</label><button type="button" class="primary-button" data-action="apply-analytics">Use on Terminal ${arrow}</button>`);
+  return `<div class="detail-page analytics-page">${head}<div class="analytics-context"><span>${icon('clock',15)} ${live?(historyReady?'5-minute session · FYERS':'FYERS history loading'):'5-minute demo session'}</span><span>Selected CE <b>${fmt(state.ce,0)}</b></span><span>Selected PE <b>${fmt(state.pe,0)}</b></span><span>Expiry <b>${draft.expiry}</b></span><span>As of <b>${AS_OF}</b></span></div>${renderTapeSection(draft.expiry)}<div class="analytics-grid"><section id="premium" class="panel analytics-card premium-card"><div class="feature-head"><div><span class="eyebrow">PRICE RESPONSE</span><h2>NIFTY vs option premiums</h2></div><span class="legend"><i style="background:#69aee5"></i> NIFTY <i class="legend-plus"></i> CE <i class="legend-minus"></i> PE</span></div><p class="card-subtitle">${historyReady?`Indexed to 100 at the start of the visible ${live?'FYERS':'demo'} session`:'Waiting for FYERS candle history'}</p><div class="analytics-chart">${response}</div><div class="card-footer"><span class="${changeClass(spotChange)}">NIFTY ${historyReady?changeText(spotChange):'—'}</span><span class="${changeClass(ceChange)}">CE ${historyReady?changeText(ceChange):'—'}</span><span class="${changeClass(peChange)}">PE ${historyReady?changeText(peChange):'—'}</span></div></section><section id="volatility" class="panel analytics-card vol-card"><div class="feature-head"><div><span class="eyebrow">VOLATILITY</span><h2>IV and skew</h2></div><span class="legend"><i class="legend-plus"></i> CE <i class="legend-minus"></i> PE</span></div><p class="card-subtitle">Selected-expiry smile · India VIX is a separate 30-day measure</p><div class="analytics-chart">${skew}</div><div class="card-footer"><span>ATM IV <b>${metrics[0].value}</b></span><span>25Δ skew <b>${metrics[2].value}</b></span></div></section><section id="positioning" class="panel analytics-card oi-card"><div class="feature-head"><div><span class="eyebrow">POSITIONING</span><h2>OI change by strike</h2></div><span class="subtle-tag">NEAR ATM</span></div><p class="card-subtitle">Put and call open interest change · selected expiry</p><div class="oi-map"><div class="oi-map-head"><span>CE ΔOI</span><span>STRIKE</span><span>PE ΔOI</span></div>${rows.filter(r=>Math.abs(r.strike-(marketStatus()?.chains?.[draft.expiry]?.atm||ATM))<=250).map(r=>{const max=30000;return `<div class="oi-map-row"><div class="oi-bar-left"><span style="width:${Math.min(100,Math.abs(r.ce.oiChange)/max*100)}%"></span><b>${short(r.ce.oiChange)}${buildUpTag(r.ce)}</b></div><strong>${fmt(r.strike,0)}</strong><div class="oi-bar-right"><span style="width:${Math.min(100,Math.abs(r.pe.oiChange)/max*100)}%"></span><b>${short(r.pe.oiChange)}${buildUpTag(r.pe)}</b></div></div>`}).join('')}</div></section><section class="panel analytics-card pcr-card"><div class="feature-head"><div><span class="eyebrow">PUT / CALL BALANCE</span><h2>PCR and OI trend</h2></div></div><div class="pcr-number"><strong>${metrics[3].value}</strong><span>OI PCR · selected expiry</span></div><div class="dual-spark"><div><span>PCR today</span>${sparkline(pcr,'#69aee5',310,75)}</div><div><span>Near-ATM OI</span>${sparkline(oi,'#5ccfc1',310,75)}</div></div><p class="panel-note">Ratio = total put OI ÷ total call OI for the selected expiry. OI alone does not show trade direction.</p></section>${chainSessionCard(draft.expiry)}${renderOiFlowCard(draft.expiry)}</div></div>`;
+}
+
+const chainSessionCache=new Map();
+async function loadChainSession(){
+  if(getRoute()!=='/analytics'||!marketStatus()?.chain)return;
+  const expiry=state.draft['/analytics'].expiry,observedAt=marketStatus()?.chains?.[expiry]?.observedAt;
+  if(!observedAt)return;
+  const cached=chainSessionCache.get(expiry);
+  if(cached?.observedAt===observedAt||cached?.loading===observedAt)return;
+  chainSessionCache.set(expiry,{...cached,loading:observedAt});
+  try{
+    const response=await fetch(`/api/chain-session?${new URLSearchParams({expiry})}`);
+    if(!response.ok)throw new Error(`Session request failed (${response.status})`);
+    const data=await response.json();
+    if(chainSessionCache.get(expiry)?.loading!==observedAt)return;
+    chainSessionCache.set(expiry,{observedAt:data.observedAt,points:data.points,sessionStart:data.sessionStart,sessionEnd:data.sessionEnd});
+  }catch(error){chainSessionCache.set(expiry,{observedAt,points:cached?.points||[],error:error.message})}
+  if(getRoute()==='/analytics'&&state.draft['/analytics'].expiry===expiry)render();
+}
+function chainSessionCard(expiry){
+  const live=!!marketStatus()?.chains?.[expiry];
+  const head=`<div class="feature-head"><div><span class="eyebrow">SAVED CHAIN SNAPSHOTS</span><h2>Straddle, IV and PCR through the session</h2></div></div>`;
+  if(!live)return `<section class="panel analytics-card session-card">${head}<div class="mini-empty">Available with FYERS chain snapshots.</div></section>`;
+  const cached=chainSessionCache.get(expiry),points=cached?.points||[],latest=[...points].reverse().find(p=>Number.isFinite(p.straddle));
+  const width=Math.max(300,Math.min(560,Math.round((window.innerWidth-160)/4)));
+  const range={sessionStart:cached?.sessionStart,sessionEnd:cached?.sessionEnd,width,height:150};
+  const chart=(key,label,digits,keys=[key])=>`<div class="session-metric"><span>${label}</span>${gexSessionChart(points,keys,{...range,digits})||'<div class="gex-session-empty">No saved values yet.</div>'}</div>`;
+  const intraday=marketStatus()?.chains?.[expiry]?.intraday,openClock=intraday?.openAt?new Date(intraday.openAt*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false}):'';
+  const straddleNow=latest&&intraday?.straddleStrike===latest.atm?latest.straddle:null,straddleDay=Number.isFinite(straddleNow)&&intraday?.straddleOpen>0?straddleNow-intraday.straddleOpen:null;
+  const signedText=(v,d,u='')=>`${v>=0?'+':'−'}${fmt(Math.abs(v),d)}${u}`;
+  const shiftText=(label,shift)=>!shift?`${label} —`:shift.moved?`${label} ${fmt(shift.from,0)} → <b>${fmt(shift.to,0)}</b> since ${new Date(shift.since*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false})}`:`${label} <b>${fmt(shift.to,0)}</b> unchanged`;
+  const walls=`<p class="wall-shift" title="Strikes holding the largest call and put open interest. Large call OI often acts as resistance and large put OI as support; they are positioning measurements, not guarantees.">${shiftText('Call OI wall',wallShift(points,'maxCeOi'))} · ${shiftText('Put OI wall',wallShift(points,'maxPeOi'))}</p>`;
+  const move=latest?`±${fmt(latest.straddle,1)} pts (${fmt(latest.straddle/latest.spot*100,2)}%)`:'—';
+  const status=cached?.error?`Session history unavailable: ${escapeHtml(cached.error)}`:cached?.loading?'Loading saved chain summaries…':`${points.length} saved snapshots for ${expiry}.`;
+  return `<section class="panel analytics-card session-card">${head}<div class="session-kpis"><div><span>ATM STRADDLE · IMPLIED MOVE</span><b>${move}</b><small>${latest?`ATM ${fmt(latest.atm,0)} CE + PE premium${Number.isFinite(straddleDay)?` · ${signedText(straddleDay,1)} since ${openClock}`:''}; a rough market-implied move to expiry, not a forecast`:'Waiting for an ATM CE and PE price'}</small></div><div><span>MAX PAIN</span><b>${latest?.maxPain?fmt(latest.maxPain,0):'—'}</b><small>Strike with the lowest total option value at expiry, from chain OI</small></div><div><span>ATM IV</span><b>${Number.isFinite(latest?.atmIv)?`${fmt(latest.atmIv,1)}%`:'—'}</b><small>Mean of ATM CE and PE IV${Number.isFinite(intraday?.atmIvDay)?` · ${signedText(intraday.atmIvDay,1,' pp')} since ${openClock}`:''}</small></div></div>${walls}<div class="session-metrics">${chart('straddle','ATM straddle (₹)',1)}${chart('atmIv','ATM IV (%)',2)}${chart('pcr','OI PCR',2)}${chart('maxCeOi','OI walls · call (red) / put (green)',0,['maxCeOi','maxPeOi'])}</div><p class="panel-note">${status} Gaps stay open where no snapshot was saved.</p></section>`;
+}
+
+function basicPage(route){
+  if(route==='/strategies')return `<div class="detail-page basic-page">${pageHeader('OPTION-BUYING WORKFLOW','Strategies','A place for directional setups and your own trading rules.')}<div class="basic-grid"><section class="panel basic-card"><span class="eyebrow">SETUP LIBRARY</span><h2>Intraday long-option setups</h2><p>Review trend, premium response, volatility and liquidity together before assessing a setup.</p><div class="basic-mini-list"><span>Trend continuation</span><span>Opening-range break</span><span>Reversal at a key level</span></div></section><section class="panel basic-card"><span class="eyebrow">NEXT PHASE</span><h2>Your playbook</h2><p>Saved checklists and setup notes will live here when persistence is added.</p><div class="empty-symbol">${icon('strategies',30)}</div></section></div></div>`;
+  if(route==='/news'){const {data,error,loading,newKeys}=newsController.getState();return renderNewsPage(data,error,loading,newKeys)}
+  const quoteMove=kind=>{if(marketStatus()?.chain&&!hasLiveCandles(kind,state.expiry,'CE',ATM))return '—';const series=candles(kind),change=(series.at(-1).close/series[0].open-1)*100;return `${change>=0?'+':'−'}${Math.abs(change).toFixed(2)}%`};
+  return `<div class="detail-page basic-page">${pageHeader('MARKET WATCH','Watchlist','A quick view of related indices and pinned option contracts.')}<div class="basic-grid"><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">INDICES · ${marketStatus()?.chain?'FYERS':'DEMO'}</span><h2>Related markets</h2></div></div>${[['NIFTY 50',fmt(SPOT),quoteMove('spot')],['NIFTY Futures',marketStatus()?.chain&&!marketStatus()?.quotes?.[marketStatus()?.futureSymbol]?'—':fmt(FUTURE),quoteMove('future')],...(marketStatus()?.chain?[]:[['BANKNIFTY','54,128.40','+0.21%']]),['India VIX',marketStatus()?.chain?(marketStatus()?.quotes?.['NSE:INDIAVIX-INDEX']?.ltp?fmt(marketStatus().quotes['NSE:INDIAVIX-INDEX'].ltp):marketStatus()?.chain?.vix?fmt(marketStatus().chain.vix):'—'):'12.84',quoteMove('vix')]].map(([n,p,c])=>`<div class="watch-row"><strong>${n}</strong><span>${p}</span><b class="${c.startsWith('+')?'positive':'negative'}">${c}</b></div>`).join('')}</section><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">PINNED CONTRACTS</span><h2>Options to compare</h2></div></div>${state.pinned.length?state.pinned.map(key=>{const [expiry,side,strike]=key.split('|'),q=toQuote(side,strike,expiry);return `<div class="watch-row"><strong>${fmt(Number(strike),0)} ${side}<small>${expiry}</small></strong><span>₹${fmt(q.ltp)}</span><button type="button" class="row-detail" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}">${icon('arrow',16)}</button></div>`}).join(''):'<div class="mini-empty">No contracts pinned yet. Open a contract detail to add one.</div>'}</section></div></div>`;
+}
+
+function render(){
+  destroyCandleCharts();const route=getRoute(),newsScroll=route==='/news'?document.querySelector('.news-page')?.scrollTop:0;let body;
+  try{body=route==='/'?terminal():route==='/option-chain'?detailedChain():route==='/gex'?detailedGex():route==='/analytics'?detailedAnalytics():basicPage(route)}
+  catch(error){console.error('Page render failed:',error);body='<div class="detail-page basic-page"><section class="panel basic-card"><h1>Page temporarily unavailable</h1><p>Refresh the page to retry. Other pages remain available in the sidebar.</p></section></div>'}
+  root.innerHTML=shell(route,body);if(route==='/'){setupCandleCharts();setupChartSplitters();setupLayoutSplitter()}setupSplitters();
+  if(route==='/news'&&newsScroll){const page=document.querySelector('.news-page');if(page)page.scrollTop=newsScroll}
+  if(route==='/analytics'&&window.__analyticsFocus){const target=document.getElementById(window.__analyticsFocus);target?.scrollIntoView({behavior:'smooth',block:'center'});window.__analyticsFocus=null}
+  ensureVisibleHistory();
+  if(route==='/gex')loadGexSession();
+  if(route==='/analytics'){loadChainSession();setupTape(state.draft['/analytics'].expiry)}
+  saveLayout();
+  if(route==='/news'&&!document.hidden)newsController.start();else newsController.stop();
+}
+
+const historyPending=new Set();
+const historyAttemptAt=new Map();
+const watchedContracts=new Set();
+async function watchContract(expiry,side,strike){
+  if(!marketStatus()?.chain)return;
+  const key=`${expiry}|${side}|${strike}`;if(watchedContracts.has(key))return;
+  watchedContracts.add(key);
+  try{const response=await fetch('/api/watch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expiry,side,strike})});
+    if(!response.ok)watchedContracts.delete(key)}catch{watchedContracts.delete(key)}
+}
+async function loadHistory(kind,expiry,side,strike,force=false,since=null){
+  if(!marketStatus()?.chain)return;
+  const key=`${kind}|${expiry}|${side}|${strike}`;
+  if(historyPending.has(key)||(!force&&(hasLiveCandles(kind,expiry,side,strike)||Date.now()-(historyAttemptAt.get(key)||0)<60000)))return;
+  historyPending.add(key);
+  historyAttemptAt.set(key,Date.now());
+  try{
+    const query=new URLSearchParams({kind,expiry,side,strike:String(strike)});
+    // A history audit only rewrites recent candles: fetch from that point, not all 93 days.
+    const last=force&&hasLiveCandles(kind,expiry,side,strike)?lastLiveCandleTime(kind,expiry,side,strike):null;
+    const from=Number.isFinite(last)?Math.min(last,Number.isFinite(since)&&since>0?since:last-2*86400):null;
+    if(Number.isFinite(from))query.set('since',String(Math.max(0,Math.floor(from))));
+    const response=await fetch(`/api/history?${query}`);
+    if(!response.ok)throw new Error(await response.text());
+    const result=await response.json();
+    if(result.candles?.length||Number.isFinite(result.since)&&hasLiveCandles(kind,expiry,side,strike)){
+      const changed=Number.isFinite(result.since)
+        ?mergeLiveHistory(kind,expiry,side,strike,result.symbol,result.candles||[],result.since,result.historyComplete===true)
+        :setLiveHistory(kind,expiry,side,strike,result.symbol,result.candles,result.historyComplete===true);
+      if(changed){
+        if(getRoute()==='/'){
+          refreshCandleCharts();
+          if(kind==='spot'||kind==='option'&&expiry===state.expiry&&
+             (side==='CE'&&strike===state.ce||side==='PE'&&strike===state.pe)){
+            const assessment=document.querySelector('.contract-attractiveness');
+            if(assessment)assessment.outerHTML=renderContractAttractiveness({expiry:state.expiry,ce:state.ce,pe:state.pe});
+          }
+          document.querySelectorAll('.candle-canvas').forEach(canvas=>{
+            const d=canvas.dataset;
+            if(d.kind!==kind||d.expiry!==expiry||(kind==='option'&&(d.side!==side||Number(d.strike)!==strike)))return;
+            const points=candles(kind,expiry,side,strike,d.timeframe||'5m'),panel=canvas.closest('.chart-panel');
+            const watermark=panel?.querySelector('.chart-watermark');
+            if(watermark)watermark.textContent=`FYERS${result.historyComplete?'':' · PARTIAL HISTORY'} · ${(d.timeframe||'5m').toUpperCase()} · ${points.length} candles`;
+            const price=panel?.querySelector('.chart-price strong');
+            if(price&&points.length)price.textContent=fmt(points.at(-1).close);
+            const base=candles(kind,expiry,side,strike,'1m'),pct=base.length?(points.at(-1).close/base[0].open-1)*100:null,pctLabel=panel?.querySelector('.chart-price span');
+            if(pctLabel){pctLabel.textContent=pct===null?'':`${pct>=0?'+':''}${pct.toFixed(2)}%`;pctLabel.className=pct===null?'':pct>=0?'positive':'negative'}
+          });
+        }else if(getRoute()==='/analytics')render();
+      }
+    }else if(getRoute()==='/'){
+      document.querySelectorAll('.candle-canvas').forEach(canvas=>{
+        const d=canvas.dataset;
+        if(d.kind!==kind||d.expiry!==expiry||(kind==='option'&&(d.side!==side||Number(d.strike)!==strike)))return;
+        const watermark=canvas.closest('.chart-panel')?.querySelector('.chart-watermark');
+        if(watermark)watermark.textContent=`FYERS HISTORY UNAVAILABLE · ${(d.timeframe||'5m').toUpperCase()}`;
+      });
+    }
+  }catch(error){console.warn('History load:',error)}finally{historyPending.delete(key)}
+}
+function ensureVisibleHistory(){
+  if(!marketStatus()?.chain)return;
+  document.querySelectorAll('.candle-canvas').forEach(canvas=>{const d=canvas.dataset;if(d.kind==='option')watchContract(d.expiry,d.side,Number(d.strike));loadHistory(d.kind,d.expiry,d.side||'CE',Number(d.strike)||ATM)});
+  if(getRoute()==='/'){
+    loadHistory('spot',state.expiry,'CE',ATM);
+    for(const [side,strike] of [['CE',state.ce],['PE',state.pe]]){watchContract(state.expiry,side,strike);loadHistory('option',state.expiry,side,strike)}
+  }
+  if(getRoute()==='/analytics'){
+    loadHistory('spot',state.expiry,'CE',ATM);
+    loadHistory('option',state.expiry,'CE',state.ce);
+    loadHistory('option',state.expiry,'PE',state.pe);
+  }
+}
+let lastWatchlistRender=0;
+function refreshLiveUi(changedQuotes={}){
+  const updated=document.querySelector('.top-asof');if(updated){const tick=marketStatus()?.lastTick;updated.textContent=`Price ${tick?new Date(tick*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—'} · Chain ${AS_OF}`}
+  if(getRoute()==='/option-chain'){
+    const expiry=state.draft['/option-chain'].expiry;
+    document.querySelectorAll('[data-action="draft-contract"]').forEach(button=>{
+      const q=optionQuote(button.dataset.side,Number(button.dataset.strike),expiry),cell=button.closest('td');
+      button.textContent=fmt(q.ltp);
+      const stale=staleQuote(q);button.classList.toggle('stale-quote',!!stale);if(stale)button.title=stale;else button.removeAttribute('title');
+      if(cell?.nextElementSibling)cell.nextElementSibling.textContent=fmt(q.bid);
+      if(cell?.nextElementSibling?.nextElementSibling)cell.nextElementSibling.nextElementSibling.textContent=fmt(q.ask);
+    });
+    const summary=document.querySelector('.summary-strip');
+    if(summary){summary.children[0]?.querySelector('b')?.replaceChildren(document.createTextNode(fmt(SPOT)));summary.children[1]?.querySelector('small')?.replaceChildren(document.createTextNode(`₹${fmt(optionQuote('CE',state.draft['/option-chain'].ce,expiry).ltp)} LTP`));summary.children[2]?.querySelector('small')?.replaceChildren(document.createTextNode(`₹${fmt(optionQuote('PE',state.draft['/option-chain'].pe,expiry).ltp)} LTP`))}
+    return;
+  }
+  if(getRoute()==='/watchlist'&&Date.now()-lastWatchlistRender>=2000){lastWatchlistRender=Date.now();render();return}
+  if(getRoute()!=='/'){return}
+  refreshCandleCharts();
+  document.querySelectorAll('.chart-panel').forEach(panel=>{
+    const d=panel.querySelector('.candle-canvas')?.dataset;if(!d)return;
+    const price=d.kind==='option'?optionQuote(d.side,Number(d.strike),d.expiry).ltp:d.kind==='spot'?SPOT:d.kind==='future'?FUTURE:marketStatus()?.quotes?.['NSE:INDIAVIX-INDEX']?.ltp;
+    if(Number.isFinite(price)){const label=panel.querySelector('.chart-price strong');if(label)label.textContent=fmt(price)}
+  });
+  document.querySelectorAll('.quote-grid').forEach(button=>{
+    const q=optionQuote(button.dataset.side,Number(button.dataset.strike),state.expiry),items=button.children;
+    if(q.side==='CE'){items[0].textContent=fmt(q.ask-q.bid);items[3].textContent=fmt(q.ltp)}
+    else{items[0].textContent=fmt(q.ltp);items[3].textContent=fmt(q.ask-q.bid)}
+  });
+  const context=document.querySelector('.strip-context');if(context){const values=context.querySelectorAll('span b');if(values.length>=3){const ready=!!marketStatus()?.quotes?.[marketStatus()?.futureSymbol];values[0].textContent=fmt(SPOT);values[1].textContent=ready?fmt(FUTURE):'—';values[2].textContent=ready?`${FUTURE-SPOT>=0?'+':''}${fmt(FUTURE-SPOT)}`:'—'}}
+  const flow=document.querySelector('.live-flow');
+  if(flow&&Date.now()-(flow.__renderedAt||0)>=1000){const html=renderLiveFlow({expiry:state.expiry,ce:state.ce,pe:state.pe});if(flow.__html!==html){flow.outerHTML=html;const fresh=document.querySelector('.live-flow');if(fresh){fresh.__html=html;fresh.__renderedAt=Date.now()}}else flow.__renderedAt=Date.now()}
+  const selected=[optionQuote('CE',state.ce,state.expiry).symbol,optionQuote('PE',state.pe,state.expiry).symbol];
+  if(selected.some(symbol=>symbol&&changedQuotes[symbol])){
+    const section=document.querySelector('.contract-attractiveness');
+    if(section)section.outerHTML=renderContractAttractiveness({expiry:state.expiry,ce:state.ce,pe:state.pe});
+  }
+}
+function refreshStatusUi(){
+  const feed=marketStatus(),mode=dataMode(),label=mode==='demo'?'Demo data':mode==='setup'?'FYERS setup':mode==='login'?'Login required':mode==='live'?'Live':mode==='stale'?'Stale':'Offline';
+  const stateBadge=document.querySelector('.status-toggle');
+  if(stateBadge){stateBadge.title=feed?.error||label;stateBadge.innerHTML=badge(label,mode==='live'?'teal':'amber')}
+  const marketBadge=document.querySelector('.top-status');
+  if(marketBadge)marketBadge.innerHTML=marketStatusBadge(feed?.market);
+  refreshActivityUi();
+  refreshBreadthUi();
+}
+function refreshActivityUi(){
+  const indicator=document.querySelector('.background-activity');if(!indicator)return;
+  const status=activityStatus(marketStatus()?.activity);
+  for(const tone of ['active','error','synced','pending'])indicator.classList.toggle(tone,tone===status.tone);
+  indicator.title=status.label;
+  indicator.setAttribute('aria-label',status.label);
+  const caption=indicator.querySelector('span');if(caption)caption.textContent=status.short;
+}
+async function selectTerminalExpiry(expiry,resetPair=false){
+  if(!marketStatus()?.chain){if(resetPair){state.ce=ATM;state.pe=ATM;render()}return}
+  try{const response=await fetch('/api/selection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expiry})});
+    if(response.ok){setLiveState(await response.json());trackGexSnapshot(state.expiry);if(resetPair){state.ce=ATM;state.pe=ATM}render()}}
+  catch(error){console.warn('Expiry selection:',error)}
+}
+// Routine per-expiry chain refreshes arrive one by one; update only what shows them.
+const chainUiDue=new Set();let chainUiTimer=null;
+function scheduleChainUi(expiry){
+  chainUiDue.add(expiry);
+  if(chainUiTimer)return;
+  chainUiTimer=setTimeout(()=>{chainUiTimer=null;const due=new Set(chainUiDue);chainUiDue.clear();refreshChainUi(due)},150);
+}
+function refreshChainUi(expiries){
+  const route=getRoute();
+  if(route==='/'){
+    if(!expiries.has(state.expiry))return;
+    const lower=document.querySelector('.lower-row');
+    if(lower){
+      // Keep the reader's place in scrolled panels across the 3-minute chain refresh.
+      const scrolls=['.chain-table-wrap','.quick-panel','.compare-list'].map(selector=>[selector,document.querySelector(selector)?.scrollTop||0]);
+      lower.outerHTML=lowerPanels();setupSplitters();
+      for(const [selector,top] of scrolls){const node=document.querySelector(selector);if(node&&top)node.scrollTop=top}
+    }
+    const profileCaption=document.querySelector('.spot-profile-status');
+    if(profileCaption)profileCaption.outerHTML=spotProfileStatus();
+    const chainStamp=document.querySelector('.top-asof');if(chainStamp)refreshLiveUi();
+    redrawCandleCharts();
+    return;
+  }
+  if(route==='/watchlist'){render();return}
+  const draft=route==='/option-chain'?state.draft['/option-chain'].expiry:route==='/gex'?state.draft['/gex'].expiry:route==='/analytics'?state.draft['/analytics'].expiry:null;
+  if(draft&&(expiries.has(draft)||route==='/gex'&&state.draft['/gex'].scope==='all'))render();
+}
+let feedSocket=null;
+function connectFeed(){
+  if(feedSocket&&feedSocket.readyState<=1)return;
+  feedSocket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/stream`);
+  feedSocket.onmessage=event=>{
+    const message=JSON.parse(event.data);
+    if(message.type==='snapshot'){
+      const wasDemo=!marketStatus()?.chain,oldExpiry=state.expiry,oldFuture=marketStatus()?.futureSymbol;
+      setLiveState(message.state);
+      if(wasDemo||oldFuture!==message.state.futureSymbol||oldExpiry!==message.state.expiry)resetChartViews();
+      if(wasDemo||!EXPIRIES.includes(oldExpiry)){state.expiry=message.state.expiry||EXPIRIES[0];state.ce=ATM;state.pe=ATM;
+        Object.values(state.draft).forEach(d=>{d.expiry=state.expiry;if('ce'in d){d.ce=ATM;d.pe=ATM}})}
+      state.pinned=state.pinned.filter(item=>EXPIRIES.includes(item.split('|')[0]));
+      trackGexSnapshot(state.expiry);
+      render();
+    }else if(message.type==='chain'){
+      const selected=updateLiveChain(message.expiry,message.chain,message.trend);
+      if(selected)trackGexSnapshot(message.expiry);
+      scheduleChainUi(message.expiry);
+    }else if(message.type==='quotes'){
+      // Status badges change through 'status' messages; quotes only touch prices and charts.
+      updateLiveQuotes(message.quotes,message.forming,message.lastTick);refreshLiveUi(message.quotes);checkLevelAlerts();
+    }else if(message.type==='status'){
+      const current=marketStatus();if(current){setLiveState({...current,mode:message.mode,market:message.market,error:message.error,lastTick:message.lastTick,activity:message.activity||current.activity});refreshStatusUi()}
+    }else if(message.type==='activity'){
+      const current=marketStatus();if(current){setLiveState({...current,activity:message.activity});refreshActivityUi()}
+    }else if(message.type==='breadth'){
+      const current=marketStatus();if(current){setLiveState({...current,breadth:message.breadth});refreshBreadthUi()}
+    }else if(message.type==='analysis'){
+      const current=marketStatus();if(current){setLiveState({...current,direction:message.direction,...('realizedVolatility20' in message?{realizedVolatility20:message.realizedVolatility20}:{})});
+        const old=document.querySelector('.quick-panel');if(old&&getRoute()==='/'){const fresh=new DOMParser().parseFromString(quickAnalysis(),'text/html').body.firstElementChild;old.replaceWith(fresh)}}
+    }else if(message.type==='history'){
+      document.querySelectorAll('.candle-canvas').forEach(canvas=>{const d=canvas.dataset;
+        const symbol=d.kind==='spot'?'NSE:NIFTY50-INDEX':d.kind==='vix'?'NSE:INDIAVIX-INDEX':d.kind==='future'?marketStatus()?.futureSymbol:marketStatus()?.chains?.[d.expiry]?.rows?.find(row=>row.strike===Number(d.strike))?.[d.side.toLowerCase()]?.symbol;
+        if(symbol===message.symbol)loadHistory(d.kind,d.expiry,d.side||'CE',Number(d.strike)||ATM,true,message.from)});
+    }
+  };
+  feedSocket.onclose=()=>{const current=marketStatus();if(current){setLiveState({...current,mode:'offline',activity:{history:false,chain:false}});render()}setTimeout(connectFeed,3000)};
+}
+async function bootLive(){
+  try{const response=await fetch('/api/state');if(!response.ok)return;
+    const live=await response.json();setLiveState(live);resetChartViews();
+    if(live.chain){state.expiry=live.expiry||live.chain.expiry;state.ce=ATM;state.pe=ATM;Object.values(state.draft).forEach(d=>{d.expiry=state.expiry;if('ce'in d){d.ce=ATM;d.pe=ATM}})}
+    trackGexSnapshot(state.expiry);
+    render();connectFeed();
+  }catch(error){console.info('FYERS service unavailable; using demo data')}
+}
+
+function setupSplitters(){
+  document.querySelectorAll('.split-handle').forEach(handle=>{
+    const index=Number(handle.dataset.split),row=handle.parentElement,narrow=row.classList.contains('narrow');
+    const shares=narrow?state.splitNarrow:state.split,minA=index===0?48:15,minB=narrow?22:index===0?15:18;
+    handle.setAttribute('aria-orientation','vertical');
+    handle.setAttribute('aria-valuemin',String(minA));
+    handle.setAttribute('aria-valuemax',String(shares[index]+shares[index+1]-minB));
+    const apply=(start,delta)=>{
+      const pair=start[index]+start[index+1],a=Math.max(minA,Math.min(start[index]+delta,pair-minB));
+      shares[index]=a;shares[index+1]=pair-a;
+      row.style.gridTemplateColumns=narrow?`${shares[0]}fr 6px ${shares[1]}fr`:`${shares[0]}fr 6px ${shares[1]}fr 6px ${shares[2]}fr`;
+      handle.setAttribute('aria-valuenow',String(Math.round(a)));
+      redrawCandleCharts();saveLayout();
+    };
+    handle.setAttribute('aria-valuenow',String(Math.round(shares[index])));
+    handle.addEventListener('keydown',e=>{if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight')return;e.preventDefault();apply([...shares],e.key==='ArrowRight'?2:-2)});
+    handle.addEventListener('pointerdown',e=>{
+      e.preventDefault();handle.setPointerCapture(e.pointerId);
+      const startX=e.clientX,start=[...shares],width=row.clientWidth;
+      const move=ev=>apply(start,(ev.clientX-startX)/width*100);
+      const up=()=>{handle.removeEventListener('pointermove',move);handle.removeEventListener('pointerup',up);handle.removeEventListener('pointercancel',up)};
+      handle.addEventListener('pointermove',move);handle.addEventListener('pointerup',up);handle.addEventListener('pointercancel',up);
+    });
+  });
+}
+
+function setupChartSplitters(){
+  document.querySelectorAll('.chart-split-handle').forEach(handle=>{
+    const group=handle.dataset.chartSplit,index=Number(handle.dataset.index),shares=state[group],axis=group==='chartColumns'||group==='scalperColumns'?'x':'y',container=handle.parentElement;
+    // Skip a malformed chart divider without aborting setup for lower-panel splitters.
+    if(!Array.isArray(shares))return;
+    handle.setAttribute('aria-valuemin','20');handle.setAttribute('aria-valuemax','80');handle.setAttribute('aria-valuenow',String(Math.round(shares[index])));
+    const apply=(start,delta)=>{
+      const size=axis==='x'?container.clientWidth:container.clientHeight,pair=start[index]+start[index+1],step=delta*(.5+50/size);
+      const low=group==='chartColumns'?20:group==='spotRows'?45:25,otherLow=group==='chartColumns'?20:group==='spotRows'?10:25,high=group==='chartColumns'?65:group==='spotRows'?90:75;
+      const a=Math.max(low,Math.min(high,start[index]+step)),limited=Math.max(low,Math.min(pair-otherLow,a));
+      shares[index]=limited;shares[index+1]=pair-limited;
+      if(group==='chartColumns'||group==='scalperColumns')container.style.gridTemplateColumns=`minmax(0,${shares[0]}fr) 6px minmax(0,${shares[1]}fr) 6px minmax(0,${shares[2]}fr)`;
+      else container.style.gridTemplateRows=`minmax(0,${shares[0]}fr) 6px minmax(0,${shares[1]}fr)`;
+      handle.setAttribute('aria-valuenow',String(Math.round(limited)));redrawCandleCharts();saveLayout();
+    };
+    handle.addEventListener('keydown',e=>{const positive=axis==='x'?e.key==='ArrowRight':e.key==='ArrowDown',negative=axis==='x'?e.key==='ArrowLeft':e.key==='ArrowUp';if(!positive&&!negative)return;e.preventDefault();apply([...shares],positive?2:-2)});
+    handle.addEventListener('pointerdown',e=>{
+      e.preventDefault();handle.setPointerCapture(e.pointerId);
+      const startPos=axis==='x'?e.clientX:e.clientY,start=[...shares];
+      const move=ev=>{const current=axis==='x'?ev.clientX:ev.clientY;apply(start,current-startPos)};
+      const up=()=>{handle.removeEventListener('pointermove',move);handle.removeEventListener('pointerup',up);handle.removeEventListener('pointercancel',up)};
+      handle.addEventListener('pointermove',move);handle.addEventListener('pointerup',up);handle.addEventListener('pointercancel',up);
+    });
+  });
+}
+
+function setupLayoutSplitter(){
+  const handle=document.querySelector('.layout-split-handle'),layout=handle?.parentElement;if(!handle||!layout)return;
+  const shares=state.layoutRows;
+  handle.setAttribute('aria-valuemin','35');handle.setAttribute('aria-valuemax','75');handle.setAttribute('aria-valuenow',String(Math.round(shares[0])));
+  const apply=(start,delta)=>{const extent=layout.querySelector('.chart-grid').clientHeight+layout.querySelector('.lower-row').clientHeight,pair=start[0]+start[1],next=Math.max(35,Math.min(75,start[0]+delta*(.5+50/extent))),a=Math.max(35,Math.min(pair-25,next)),chartMin=window.innerWidth<1500?310:350,lowerMin=window.innerWidth<1500?270:305;shares[0]=a;shares[1]=pair-a;layout.style.gridTemplateRows=`48px minmax(${chartMin}px,${shares[0]}fr) 6px minmax(${lowerMin}px,${shares[1]}fr)`;handle.setAttribute('aria-valuenow',String(Math.round(a)));redrawCandleCharts();saveLayout()};
+  handle.addEventListener('keydown',e=>{if(e.key!=='ArrowUp'&&e.key!=='ArrowDown')return;e.preventDefault();apply([...shares],e.key==='ArrowUp'?-24:24)});
+  handle.addEventListener('pointerdown',e=>{e.preventDefault();handle.setPointerCapture(e.pointerId);const y=e.clientY,start=[...shares],move=ev=>apply(start,ev.clientY-y),up=()=>{handle.removeEventListener('pointermove',move);handle.removeEventListener('pointerup',up);handle.removeEventListener('pointercancel',up)};handle.addEventListener('pointermove',move);handle.addEventListener('pointerup',up);handle.addEventListener('pointercancel',up)});
+}
+
+root.addEventListener('click',e=>{const target=e.target.closest('[data-action]');if(!target){if(e.target.closest('.indicator-dialog'))return;if((state.timeframeMenu&&!e.target.closest('.timeframe-widget'))||(state.indicatorMenu&&!e.target.closest('.indicator-widget'))){state.timeframeMenu=null;state.indicatorMenu=false;render()}return}const action=target.dataset.action,side=target.dataset.side,strike=Number(target.dataset.strike),expiry=target.dataset.expiry;let rerender=true;
+  if(action!=='toggle-timeframe'&&action!=='set-timeframe')state.timeframeMenu=null;
+  if(!['toggle-indicators','reset-indicators'].includes(action))state.indicatorMenu=false;
+  if(action==='theme'){const next=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=next;try{localStorage.setItem('terminal-theme',next)}catch{}}
+  else if(action==='settings')state.settingsOpen=!state.settingsOpen;
+  else if(action==='close-settings')state.settingsOpen=false;
+  else if(action==='show-fyers-setup'){state.detail=null;state.fyersSetupOpen=true}
+  else if(action==='close-fyers-setup')state.fyersSetupOpen=false;
+  else if(action==='news-mark-all-seen')newsController.markAllSeen([...document.querySelectorAll('.news-item-new [data-news-key]')].map(link=>link.dataset.newsKey));
+  else if(action==='status-menu')state.statusMenu=!state.statusMenu;
+  else if(action==='set-status'){state.status=target.dataset.value;state.statusMenu=false}
+  else if(action==='reset-chart-panes'){state.layoutRows=[62,38];resetChartViews();if(state.scalperMode)state.scalperColumns=[33,34,33];else{state.chartColumns=[36,36,28];state.spotRows=[72,28];state.optionRows=[50,50]}}
+  else if(action==='toggle-charts-only')state.chartsOnly=!state.chartsOnly;
+  else if(action==='jump-latest'){jumpToLatestChart(target.dataset.id);rerender=false}
+  else if(action==='reset-atm'){state.ce=ATM;state.pe=ATM}
+  else if(action==='chain-tab')state.chainTab=target.dataset.value;
+  else if(action==='insight-tab')state.insightTab=target.dataset.value;
+  else if(action==='select-contract')state[side.toLowerCase()]=strike;
+  else if(action==='step-strike'){const rows=optionChain(state.expiry),strikes=rows.map(r=>r.strike),next=strikes.indexOf(state[side.toLowerCase()])+Number(target.dataset.step);state[side.toLowerCase()]=strikes[Math.max(0,Math.min(strikes.length-1,next))]}
+  else if(action==='chain-range')state.chainRange=target.dataset.value==='full'?'full':Number(target.dataset.value);
+  else if(action==='toggle-timeframe')state.timeframeMenu=state.timeframeMenu===target.dataset.id?null:target.dataset.id;
+  else if(action==='toggle-indicators'){state.indicatorMenu=target.dataset.id;state.indicatorDraft=chartIndicatorSettings(target.dataset.id)}
+  else if(action==='reset-indicators'){state.indicatorMenu=target.dataset.id;state.indicatorDraft=defaultIndicatorSettings()}
+  else if(action==='close-indicators'){state.indicatorMenu=false;state.indicatorDraft=null}
+  else if(action==='toggle-gex-overlay')state.gexOverlay=!state.gexOverlay;
+  else if(action==='set-timeframe'){if(TIMEFRAMES.includes(target.dataset.value))state.timeframes[target.dataset.id]=target.dataset.value;state.timeframeMenu=null}
+  else if(action==='draft-contract')state.draft['/option-chain'][side.toLowerCase()]=strike;
+  else if(action==='show-detail')state.detail=toQuote(side,strike,expiry||state.expiry);
+  else if(action==='close-detail')state.detail=null;
+  else if(action==='pin'){const selectedExpiry=expiry||state.expiry,key=k(toQuote(side,strike,selectedExpiry));state.pinned=state.pinned.includes(key)?state.pinned.filter(x=>x!==key):[...state.pinned,key].slice(-6);if(state.pinned.includes(key)){watchContract(selectedExpiry,side,strike);loadHistory('option',selectedExpiry,side,strike)}}
+  else if(action==='apply-chain'){const d=state.draft['/option-chain'];state.expiry=d.expiry;state.ce=d.ce;state.pe=d.pe;selectTerminalExpiry(d.expiry);location.hash='#/';return}
+  else if(action==='apply-gex'){state.expiry=state.draft['/gex'].expiry;selectTerminalExpiry(state.expiry,true);location.hash='#/';return}
+  else if(action==='apply-analytics'){state.expiry=state.draft['/analytics'].expiry;selectTerminalExpiry(state.expiry,true);location.hash='#/';return}
+  else if(action==='gex-scope')state.draft['/gex'].scope=target.dataset.value;
+  else if(action==='expand-chart')state.expanded=state.expanded===target.dataset.id?null:target.dataset.id;
+  else rerender=false;
+  if(rerender){render();if(state.indicatorMenu)document.querySelector('.indicator-dialog input')?.focus();else if(action==='close-indicators')document.querySelector(`[data-action="toggle-indicators"][data-id="${target.dataset.id||target.closest('.indicator-dialog')?.querySelector('form')?.dataset.indicatorForm}"]`)?.focus()}
+});
+function markNewsLinkSeen(event){
+  const link=event.target.closest('[data-news-key]');
+  if(!link||!newsController.markSeen(link.dataset.newsKey))return;
+  const row=link.closest('.news-item');row?.classList.remove('news-item-new');row?.querySelector('.news-new-tag')?.remove();
+  const button=document.querySelector('.news-mark-seen'),remaining=document.querySelectorAll('.news-item-new').length;
+  if(button){if(remaining)button.textContent=`Mark ${remaining} new as seen`;else button.remove()}
+}
+root.addEventListener('click',markNewsLinkSeen);
+root.addEventListener('auxclick',markNewsLinkSeen);
+root.addEventListener('submit',e=>{
+  const form=e.target.closest('[data-indicator-form]');if(!form)return;
+  e.preventDefault();if(!form.reportValidity())return;
+  const id=form.dataset.indicatorForm;setChartIndicatorSettings(id,indicatorSettingsFromForm(form));
+  state.indicatorMenu=false;state.indicatorDraft=null;render();
+  document.querySelector(`[data-action="toggle-indicators"][data-id="${id}"]`)?.focus();
+});
+root.addEventListener('change',e=>{const target=e.target;if(target.dataset.action==='volume'){setChartVolumeEnabled(target.checked)}else if(target.dataset.action==='level-alerts'){levelAlerts=target.checked;alertSide.clear();try{localStorage.setItem(ALERT_KEY,String(levelAlerts))}catch{}try{if(levelAlerts&&typeof Notification!=='undefined'&&Notification.permission==='default')Notification.requestPermission()}catch{}}else if(target.dataset.action==='chart-grid'){setChartGridEnabled(target.checked)}else if(target.dataset.action==='spot-profile-mode'){setSpotProfileSettings({mode:target.value});render()}else if(target.dataset.action==='spot-profile-compare'){setSpotProfileSettings({compare:target.value});const caption=document.querySelector('.spot-profile-status');if(caption)caption.outerHTML=spotProfileStatus();redrawCandleCharts()}else if(target.dataset.action==='profile-strike-count'){setSpotProfileSettings({strikeCount:target.value});render()}else if(target.dataset.action==='scalper-mode'){state.scalperMode=target.checked;render()}else if(target.dataset.action==='terminal-expiry'){state.expiry=target.value;selectTerminalExpiry(state.expiry,true);render()}else if(target.dataset.action==='chain-range'){state.chainRange=target.value==='full'?'full':Number(target.value);render()}else if(target.dataset.action==='draft-expiry'){const d=state.draft[target.dataset.page];d.expiry=target.value;if(target.dataset.page==='/option-chain'){d.ce=marketStatus()?.chains?.[d.expiry]?.atm||ATM;d.pe=d.ce}render()}});
+root.addEventListener('click',e=>{const link=e.target.closest('[data-focus]');if(link){window.__analyticsFocus=link.dataset.focus;setTimeout(()=>{if(getRoute()==='/analytics'){document.getElementById(link.dataset.focus)?.scrollIntoView({behavior:'smooth',block:'center'});window.__analyticsFocus=null}},30)}});
+window.addEventListener('keydown',e=>{
+  if(!state.indicatorMenu||e.key!=='Tab')return;
+  const controls=[...document.querySelectorAll('.indicator-dialog button,.indicator-dialog input')],first=controls[0],last=controls.at(-1);
+  if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus()}
+  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus()}
+});
+window.addEventListener('hashchange',()=>{state.timeframeMenu=null;state.indicatorMenu=false;render()});
+document.addEventListener('visibilitychange',()=>{if(getRoute()==='/news'){if(document.hidden)newsController.stop();else{newsController.start();render()}}});
+window.addEventListener('online',render);window.addEventListener('offline',render);
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&(state.detail||state.fyersSetupOpen||state.expanded||state.statusMenu||state.timeframeMenu||state.indicatorMenu||state.settingsOpen)){state.detail=null;state.fyersSetupOpen=false;state.expanded=null;state.statusMenu=false;state.timeframeMenu=null;state.indicatorMenu=false;state.settingsOpen=false;render()}});
+window.addEventListener('resize',()=>{const narrow=window.innerWidth<1500;if(narrow!==state.previousNarrow){state.previousNarrow=narrow;render()}});
+const breadthAgeTimer=setInterval(refreshBreadthUi,60_000);breadthAgeTimer.unref?.();
+render();
+bootLive();

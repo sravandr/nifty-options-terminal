@@ -1,0 +1,1177 @@
+"""Local, read-only FYERS collector and browser API for the Terminal prototype."""
+
+from __future__ import annotations
+
+import asyncio
+import bisect
+import contextlib
+import json
+import logging
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import requests
+from aiohttp import WSCloseCode, WSMsgType, web
+from fyers_apiv3 import fyersModel
+from fyers_apiv3.FyersWebsocket import data_ws
+
+from analytics import _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20
+from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
+from news import NewsCache
+from store import Store, session_bounds
+from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
+
+
+NEWS_CACHE_KEY = web.AppKey("news_cache", NewsCache)
+
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCAL = ROOT / ".local"
+IST = ZoneInfo("Asia/Kolkata")
+SPOT = "NSE:NIFTY50-INDEX"
+VIX = "NSE:INDIAVIX-INDEX"
+PORT = int(os.environ.get("TERMINAL_PORT", "4174"))
+REDIRECT = f"http://127.0.0.1:{PORT}/api/auth/callback"
+LOG = logging.getLogger("terminal")
+HISTORY_LOOKBACK_DAYS = 93
+HISTORY_CHUNK_DAYS = 30
+HISTORY_AUDIT_INTERVAL = 900
+BREADTH_INTERVAL = 1800
+CHAIN_INTERVAL = 180
+# The selected expiry and the nearest few refresh every CHAIN_INTERVAL; later
+# (mostly monthly/quarterly) expiries change slowly and refresh less often.
+NEAR_EXPIRY_COUNT = 3
+FAR_EXPIRY_INTERVAL = 900
+# Optional ceiling for the market socket. 0 subscribes every active watch.
+SOCKET_SYMBOL_LIMIT = int(os.environ.get("TERMINAL_SOCKET_LIMIT", "0") or 0)
+
+
+QUOTE_FIELDS = (("avg_trade_price", "vwap"), ("tot_buy_qty", "buyQty"), ("tot_sell_qty", "sellQty"),
+                ("bid_size", "bidSize"), ("ask_size", "askSize"), ("open_price", "open"),
+                ("high_price", "high"), ("low_price", "low"), ("prev_close_price", "prevClose"),
+                ("vol_traded_today", "volume"), ("chp", "changePercent"))
+INTRADAY_WINDOW = 30 * 60
+
+
+def is_market_candle_time(timestamp: int) -> bool:
+    market_time = datetime.fromtimestamp(timestamp, IST)
+    minute_of_day = market_time.hour * 60 + market_time.minute
+    return market_time.weekday() < 5 and 9 * 60 <= minute_of_day <= 15 * 60 + 40
+
+
+class RateGate:
+    """Shared conservative budget, including concurrent history requests."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = asyncio.Lock()
+        self.second = deque()
+        self.minute = deque()
+        self.day = deque()
+
+    async def acquire(self):
+        async with self.lock:
+            while True:
+                now = self.clock()
+                for queue, window in ((self.second, 1), (self.minute, 60), (self.day, 86400)):
+                    while queue and queue[0] <= now - window:
+                        queue.popleft()
+                if len(self.second) < 5 and len(self.minute) < 120 and len(self.day) < 5000:
+                    for queue in (self.second, self.minute, self.day):
+                        queue.append(now)
+                    return
+                delays = [queue[0] + window - now for queue, window, cap in
+                          ((self.second, 1, 5), (self.minute, 60, 120), (self.day, 86400, 5000))
+                          if len(queue) >= cap]
+                await asyncio.sleep(max(.05, min(delays)))
+
+    async def try_acquire_low_priority(self) -> bool:
+        """Reserve a single optional request only with ample FYERS budget left."""
+        async with self.lock:
+            now = self.clock()
+            for queue, window in ((self.second, 1), (self.minute, 60), (self.day, 86400)):
+                while queue and queue[0] <= now - window:
+                    queue.popleft()
+            if len(self.second) >= 4 or len(self.minute) >= 40 or len(self.day) >= 4500:
+                return False
+            for queue in (self.second, self.minute, self.day):
+                queue.append(now)
+            return True
+
+
+def select_nifty_future(master: dict, now: float) -> str:
+    candidates = []
+    for symbol, item in master.items():
+        if not re.fullmatch(r"NSE:NIFTY\d{2}[A-Z]{3}FUT", symbol):
+            continue
+        try:
+            epoch = float(item.get("expiryDate"))
+        except (TypeError, ValueError):
+            continue
+        if epoch > now:
+            candidates.append((epoch, symbol))
+    if not candidates:
+        raise RuntimeError("No active NIFTY futures symbol in FYERS master")
+    return min(candidates)[1]
+
+
+def _master_future(path: Path, download: bool) -> str:
+    """Download (when due) and scan the large FYERS master off the event loop."""
+    if download:
+        response = requests.get("https://public.fyers.in/sym_details/NSE_FO_sym_master.json", timeout=30)
+        response.raise_for_status()
+        path.write_bytes(response.content)
+    master = json.loads(path.read_bytes())
+    symbol = select_nifty_future(master, time.time())
+    del master
+    return symbol
+
+
+def _finite(value):
+    if isinstance(value, float):
+        return value if value == value and value not in (float("inf"), float("-inf")) else None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
+
+
+def safe_dumps(value) -> str:
+    """Strict JSON: a NaN or infinity anywhere becomes null instead of breaking the browser's parser."""
+    try:
+        return json.dumps(value, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return json.dumps(_finite(value), separators=(",", ":"), allow_nan=False)
+
+
+def json_response(payload, status: int = 200):
+    """Compact, compressed JSON (large candle and chain payloads shrink ~5–10×)."""
+    response = web.json_response(payload, status=status, dumps=safe_dumps)
+    response.enable_compression()
+    return response
+
+
+class Collector:
+    def __init__(self):
+        self.store = Store(LOCAL / "terminal.sqlite3")
+        self.gate = RateGate()
+        self.app_id = os.environ.get("FYERS_APP_ID", "").strip()
+        self.secret = os.environ.get("FYERS_SECRET_ID", "").strip()
+        self.token = ""
+        self.fyers = None
+        self.socket = None
+        self.socket_online = False
+        self.loop = None
+        self.tasks: list[asyncio.Task] = []
+        self.feed_tasks: list[asyncio.Task] = []
+        self.clients: set[web.WebSocketResponse] = set()
+        self.changed_quotes: dict[str, dict] = {}
+        self.quotes: dict[str, dict] = {}
+        self.pending_candles: dict[tuple[str, int], dict] = {}
+        self.tick_state: dict[str, dict] = {}
+        self.subscribed: set[str] = set()
+        self.expiry_map: dict[str, str] = {}
+        self.chain_fetched_at: dict[str, float] = {}
+        self.expiry = self.store.meta("selected_expiry") or ""
+        self.chain = self.store.latest_chain(self.expiry) if self.expiry else self.store.latest_chain()
+        self.chains = {self.chain["expiry"]: self.chain} if self.chain else {}
+        self.future_symbol = self.store.meta("future_symbol") or ""
+        self.last_structure = None
+        self.last_tick = 0
+        self.error = ""
+        self.market = "unknown"
+        self.backfilling: set[str] = set()
+        self.last_history_fetch: dict[str, float] = {}
+        self.last_history_success: set[str] = set()
+        self.history_wakeup = asyncio.Event()
+        self.history_audit_running = False
+        self.history_sync_at = int(self.store.meta("history_sync_at") or 0)
+        self.history_sync_error = ""
+        self.chain_refreshing = False
+        self.auth_state = ""
+        self.generation = 0
+        self.watch_order: list[str] = list(dict.fromkeys(json.loads(
+            self.store.meta("watched_symbols") or "[]")))
+        self.watched: set[str] = set(self.watch_order)
+        self.last_status_notice = None
+        self.last_status_poll = 0.0
+        self.breadth_roster = json.loads(self.store.meta("nifty50_roster") or "[]")
+        roster_valid = len(self.breadth_roster) == 50 and len(set(self.breadth_roster)) == 50
+        if not roster_valid:
+            self.breadth_roster = parse_constituents(
+                (ROOT / "server" / "nifty50_seed.csv").read_text(encoding="utf-8-sig"))
+        self.breadth_roster_date = (self.store.meta("nifty50_roster_date") or "") if roster_valid else ""
+        self.breadth = json.loads(self.store.meta("nifty50_breadth") or "null")
+        self.breadth_last_attempt = -BREADTH_INTERVAL
+        self.breadth_roster_attempt = -1800.0
+
+    # In-memory candle cache ---------------------------------------------------
+    # Spot and futures 1m history is read every minute by the directional meter.
+    # Keep it in memory, fold completed stream minutes in, and reload only after a
+    # history audit rewrites the symbol.
+    def recent_candles(self, symbol: str, days: int = HISTORY_LOOKBACK_DAYS) -> list[dict]:
+        cache = self.__dict__.setdefault("_candle_cache", {})
+        start = int(time.time()) - days * 86400
+        entry = cache.get(symbol)
+        if entry is None or entry["from"] > start:
+            entry = {"from": start - 86400, "rows": self.store.candles(symbol, start - 86400)}
+            cache[symbol] = entry
+        rows = entry["rows"]
+        if rows and rows[0]["time"] < start - 2 * 86400:
+            del rows[:bisect.bisect_left(rows, start - 86400, key=lambda row: row["time"])]
+            entry["from"] = start - 86400
+        return rows[bisect.bisect_left(rows, start, key=lambda row: row["time"]):]
+
+    def _cache_merge_stream(self, symbol: str, candles: list[dict]):
+        entry = self.__dict__.get("_candle_cache", {}).get(symbol)
+        if entry is None:
+            return
+        rows = entry["rows"]
+        for candle in sorted(candles, key=lambda item: item["time"]):
+            index = bisect.bisect_left(rows, candle["time"], key=lambda row: row["time"])
+            if index < len(rows) and rows[index]["time"] == candle["time"]:
+                row = rows[index]  # Same merge rule as Store.put_candles(source="stream").
+                row.update(high=max(row["high"], candle["high"]), low=min(row["low"], candle["low"]),
+                           close=candle["close"], volume=max(row["volume"] or 0, candle.get("volume") or 0))
+            else:
+                rows.insert(index, {key: candle.get(key, 0) for key in
+                                    ("time", "open", "high", "low", "close", "volume")})
+
+    def _cache_invalidate(self, symbol: str):
+        self.__dict__.get("_candle_cache", {}).pop(symbol, None)
+
+    # State -------------------------------------------------------------------
+    def status_mode(self):
+        age = time.time() - self.last_tick if self.last_tick else 1e9
+        return "setup" if not self.app_id or not self.secret else "login" if not self.token else (
+            "live" if self.socket_online and age < 15 else "stale" if self.socket_online else "offline")
+
+    def activity(self):
+        return {"history": bool(getattr(self, "history_audit_running", False)),
+                "chain": bool(getattr(self, "chain_refreshing", False)),
+                "historySyncedAt": self.history_sync_at,
+                "historyError": self.history_sync_error}
+
+    async def announce_activity(self):
+        await self.broadcast({"type": "activity", "activity": self.activity()})
+
+    def summary(self):
+        mode = self.status_mode()
+        now = int(time.time())
+        spot_history = self.recent_candles(SPOT)
+        return {"mode": mode, "market": self.market, "lastTick": self.last_tick,
+                "activity": self.activity(),
+                "breadth": self.breadth,
+                "chainAt": self.chain["observedAt"] if self.chain else None,
+                "error": self.error, "expiry": self.expiry,
+                "expiries": list(self.expiry_map) or ([self.chain["expiry"]] if self.chain else []),
+                "chain": self.chain, "chains": self.chains, "quotes": self.quotes,
+                "futureSymbol": self.future_symbol,
+                "trends": {expiry: self.store.chain_trend(expiry) for expiry in self.chains},
+                "direction": self.direction(spot_history, now),
+                "realizedVolatility20": realized_volatility_20(spot_history, now)}
+
+    def structure(self):
+        return (tuple(self.expiry_map), self.expiry, self.future_symbol)
+
+    def direction(self, spot_history=None, now=None):
+        if not self.chain or not self.future_symbol:
+            return directional_meter([], [])
+        now = int(now or time.time())
+        if spot_history is None:
+            spot_history = self.recent_candles(SPOT)
+        return directional_meter(spot_history, self.recent_candles(self.future_symbol, 2), now=now)
+
+    async def call(self, method: str, data=None):
+        if not self.fyers:
+            raise RuntimeError("FYERS login required")
+        for attempt in range(3):
+            await self.gate.acquire()
+            result = await asyncio.to_thread(getattr(self.fyers, method), data) if data is not None else \
+                     await asyncio.to_thread(getattr(self.fyers, method))
+            if result.get("s") == "ok" or result.get("code") in (200, 201):
+                return result
+            # Newly listed options have no candles in earlier audit windows.
+            # FYERS reports this as a normal empty range, without a numeric code.
+            if method == "history" and result.get("s") == "no_data":
+                return {"candles": []}
+            code = result.get("code")
+            if code in (-8, -15, -16, -17, 401):
+                self.token = ""
+                self.fyers = None
+                self.error = "FYERS session expired. Log in again."
+                raise RuntimeError(self.error)
+            if code not in (429, -429):
+                raise RuntimeError(result.get("message") or f"FYERS {method} failed: {code}")
+            await asyncio.sleep(min(30, 2 ** attempt * 5))
+        raise RuntimeError("FYERS rate limit; collection paused")
+
+    def make_model(self):
+        # SDK request logs belong in ignored .local/, not the project root.
+        return fyersModel.FyersModel(client_id=self.app_id, token=self.token, log_path=str(LOCAL))
+
+    async def load_token(self):
+        path = LOCAL / "auth.json"
+        if not path.exists() or not self.app_id or not self.secret:
+            return
+        try:
+            saved = json.loads(path.read_text())
+            if saved.get("appId") != self.app_id or saved.get("date") != datetime.now(IST).date().isoformat():
+                return
+            self.token = saved["token"]
+            self.fyers = self.make_model()
+            await self.call("get_profile")
+            await self.start_feed()
+        except Exception:
+            self.token = ""
+            self.fyers = None
+
+    async def login(self, code: str):
+        session = fyersModel.SessionModel(client_id=self.app_id, secret_key=self.secret,
+                    redirect_uri=REDIRECT, response_type="code", grant_type="authorization_code")
+        session.set_token(code)
+        response = await asyncio.to_thread(session.generate_token)
+        if response.get("s") != "ok" or not response.get("access_token"):
+            raise RuntimeError(response.get("message") or "FYERS login failed")
+        self.token = response["access_token"]
+        self.fyers = self.make_model()
+        LOCAL.mkdir(exist_ok=True)
+        (LOCAL / "auth.json").write_text(json.dumps({"appId": self.app_id, "token": self.token,
+                                    "date": datetime.now(IST).date().isoformat()}))
+        self.error = ""
+        await self.start_feed()
+
+    async def start_feed(self):
+        self.generation += 1
+        generation = self.generation
+        # A re-login must not leave the previous generation's loops calling FYERS
+        # until their next sleep ends.
+        for task in self.feed_tasks:
+            task.cancel()
+        self.feed_tasks = []
+        if self.socket:
+            with contextlib.suppress(Exception):
+                self.socket.close_connection()
+        self.socket_online = False
+        if self.store.meta("future_resolution_date") != datetime.now(IST).date().isoformat():
+            self.future_symbol = ""
+        # Refresh the chain and futures contract before the socket and history
+        # worker can subscribe to yesterday's expired instruments.
+        self.chain_refreshing = True
+        await self.announce_activity()
+        try:
+            await self.fetch_chain()
+        except Exception as exc:
+            self.error = f"Contract refresh: {exc}"
+            LOG.warning(self.error)
+        finally:
+            self.chain_refreshing = False
+            await self.announce_activity()
+        self.socket = data_ws.FyersDataSocket(
+            access_token=f"{self.app_id}:{self.token}", write_to_file=False,
+            litemode=False, reconnect=True, log_path=str(LOCAL),
+            on_connect=lambda: self.loop.call_soon_threadsafe(self.socket_opened),
+            on_message=lambda message: self.loop.call_soon_threadsafe(self.tick, message),
+            on_error=lambda error: self.loop.call_soon_threadsafe(self.socket_error, error),
+            on_close=lambda message: self.loop.call_soon_threadsafe(self.socket_closed))
+        threading.Thread(target=self.socket.connect, daemon=True, name="fyers-data-socket").start()
+        self.feed_tasks = [asyncio.create_task(self.chain_loop(generation)),
+                           asyncio.create_task(self.market_loop(generation)),
+                           asyncio.create_task(self.history_audit_loop(generation)),
+                           asyncio.create_task(self.breadth_loop(generation))]
+        self.history_wakeup.set()
+
+    def socket_opened(self):
+        LOG.info("market socket connect callback; refreshing subscriptions")
+        self.socket_online = True
+        self.subscribed.clear()
+        # Volume traded while disconnected must not land in the first minute after reconnecting;
+        # the history audit fills those minutes with FYERS' own volume.
+        for state in self.__dict__.get("tick_state", {}).values():
+            state["volume"] = None
+        self.refresh_subscriptions()
+        self.history_wakeup.set()
+
+    def socket_error(self, error):
+        text = str(error)
+        # FYERS also reports rejected requests (e.g. code -300 "Please provide a valid symbol" for one
+        # subscribe/unsubscribe) through on_error while the connection keeps streaming. Those must not
+        # mark the feed offline, or every later subscription change is skipped.
+        rejected = (isinstance(error, dict) and error.get("s") == "error") or \
+            (isinstance(error, str) and "'s': 'error'" in error and "'code'" in error)
+        if rejected:
+            add, remove = getattr(self, "last_subscription_change", ((), ()))
+            LOG.warning("market socket request rejected: %s (last change add=%s remove=%s)",
+                        text[:200], sorted(add), sorted(remove))
+            return
+        self.error = f"Market socket: {text[:140]}"
+        LOG.warning(self.error)
+        self.socket_online = False
+
+    def socket_closed(self):
+        LOG.warning("market socket closed")
+        self.socket_online = False
+
+    def wanted_symbols(self):
+        active = {leg["symbol"] for expiry, chain in self.chains.items()
+                  if expiry in self.expiry_map for row in chain["rows"]
+                  for leg in (row["ce"], row["pe"])}
+        symbols = {SPOT, VIX}
+        if self.future_symbol and self.store.meta("future_resolution_date") == datetime.now(IST).date().isoformat():
+            symbols.add(self.future_symbol)
+        if self.chain and self.chain["expiry"] in self.expiry_map:
+            # ATM ±10 strikes: the tape shows ±5 but counts broad volume spikes over ±10.
+            for row in strikes_around(self.chain, BROAD_STRIKES):
+                symbols.update((row["ce"]["symbol"], row["pe"]["symbol"]))
+        symbols = {s for s in symbols if s}
+        # Watched contracts: most recently viewed first, so an optional socket
+        # ceiling (TERMINAL_SOCKET_LIMIT) keeps the newest watches streaming.
+        order = getattr(self, "watch_order", None) or sorted(self.watched)
+        for symbol in reversed(order):
+            if SOCKET_SYMBOL_LIMIT and len(symbols) >= SOCKET_SYMBOL_LIMIT:
+                break
+            if symbol in self.watched and symbol in active:
+                symbols.add(symbol)
+        return symbols
+
+    def prune_watches(self):
+        """Forget watches whose contracts have expired (all live expiries are loaded)."""
+        if not self.expiry_map or any(expiry not in self.chains for expiry in self.expiry_map):
+            return
+        for expiry in [expiry for expiry in self.chains if expiry not in self.expiry_map]:
+            del self.chains[expiry]
+        active = {leg["symbol"] for chain in self.chains.values()
+                  for row in chain["rows"] for leg in (row["ce"], row["pe"])}
+        kept = [symbol for symbol in self.watch_order if symbol in active]
+        if kept != self.watch_order:
+            LOG.info("pruned %d expired watched contracts", len(self.watch_order) - len(kept))
+            self.watch_order = kept
+            self.watched = set(kept)
+            self.store.put_meta("watched_symbols", json.dumps(kept))
+
+    def refresh_subscriptions(self):
+        if not self.socket_online or not self.socket:
+            return
+        wanted = self.wanted_symbols()
+        remove, add = self.subscribed - wanted, wanted - self.subscribed
+        if remove or add:
+            LOG.info("market socket subscriptions: add=%d remove=%d target=%d",
+                     len(add), len(remove), len(wanted))
+            self.last_subscription_change = (tuple(add), tuple(remove))
+        # One symbol per request: if FYERS rejects one symbol, the rest of the change still applies.
+        for symbol in sorted(remove):
+            with contextlib.suppress(Exception):
+                self.socket.unsubscribe(symbols=[symbol], data_type="SymbolUpdate")
+        for symbol in sorted(add):
+            with contextlib.suppress(Exception):
+                self.socket.subscribe(symbols=[symbol], data_type="SymbolUpdate")
+        self.subscribed = wanted
+
+    def tick(self, message: dict):
+        if not isinstance(message, dict):
+            return
+        symbol = message.get("symbol")
+        price = message.get("ltp")
+        if not symbol or price is None:
+            return
+        try:
+            price = float(price)
+            traded = message.get("last_traded_time")
+            traded = int(float(traded)) if traded not in (None, "") else None
+            timestamp = traded or int(float(message.get("exch_feed_time") or time.time()))
+        except (TypeError, ValueError):
+            return
+        if price <= 0:
+            return
+        # Data is arriving, so the connection is up even if an earlier error marked it offline.
+        if not getattr(self, "socket_online", True) and getattr(self, "socket", None) is not None:
+            self.socket_online = True
+            LOG.info("market socket data resumed; refreshing subscriptions")
+            self.refresh_subscriptions()
+        quote = {"symbol": symbol, "ltp": price, "bid": message.get("bid_price"),
+                 "ask": message.get("ask_price"), "time": timestamp}
+        # Full-mode option/futures updates also carry order flow and day statistics.
+        for field, name in QUOTE_FIELDS:
+            value = message.get(field)
+            if value is not None:
+                quote[name] = value
+        self.quotes[symbol] = quote
+        self.changed_quotes[symbol] = quote
+        received = time.time()
+        if not received - 90 * 86400 <= timestamp <= received + 60:
+            return
+        if not is_market_candle_time(timestamp):
+            return
+        self.last_tick = max(self.last_tick, timestamp)
+        # Per-minute traded volume from the cumulative day volume. The first update
+        # after a (re)start has no baseline and contributes nothing.
+        states = self.__dict__.setdefault("tick_state", {})
+        previous = states.get(symbol)
+        try:
+            day_volume = float(message["vol_traded_today"]) if message.get("vol_traded_today") is not None else None
+        except (TypeError, ValueError):
+            day_volume = None
+        delta = 0.0
+        if previous and day_volume is not None and previous.get("volume") is not None and \
+                day_volume >= previous["volume"]:
+            delta = day_volume - previous["volume"]
+        states[symbol] = {"traded": traded, "price": price,
+                          "volume": day_volume if day_volume is not None else (previous or {}).get("volume")}
+        # A bid/ask-only update repeats the previous trade's time and price. It must
+        # not create (or extend) a candle in that old minute.
+        if previous and traded is not None and traded == previous.get("traded") and \
+                price == previous.get("price") and not delta:
+            return
+        minute = timestamp - timestamp % 60
+        key = (symbol, minute)
+        candle = self.pending_candles.get(key)
+        if not candle:
+            candle = {"time": minute, "open": price, "high": price, "low": price,
+                      "close": price, "volume": delta}
+            self.pending_candles[key] = candle
+        else:
+            candle["high"] = max(candle["high"], price)
+            candle["low"] = min(candle["low"], price)
+            candle["close"] = price
+            candle["volume"] = (candle.get("volume") or 0) + delta
+
+    async def flush_loop(self):
+        while True:
+            await asyncio.sleep(.5)
+            if time.monotonic() - self.last_status_poll >= 5:
+                self.last_status_poll = time.monotonic()
+                notice = (self.status_mode(), self.market, self.error,
+                          self.history_audit_running, self.chain_refreshing)
+                if notice != self.last_status_notice:
+                    self.last_status_notice = notice
+                    await self.broadcast({"type": "status", "mode": notice[0],
+                                          "market": notice[1], "error": notice[2],
+                                          "lastTick": self.last_tick,
+                                          "activity": self.activity()})
+            cutoff = int(time.time()) // 60 * 60
+            complete = {}
+            for (symbol, minute), candle in list(self.pending_candles.items()):
+                if minute < cutoff:
+                    complete.setdefault(symbol, []).append(candle)
+                    del self.pending_candles[(symbol, minute)]
+            for symbol, candles in complete.items():
+                self.store.put_candles(symbol, candles, "stream")
+                self._cache_merge_stream(symbol, candles)
+            if complete:
+                await self.broadcast({"type": "analysis", "direction": self.direction()})
+            if self.changed_quotes:
+                changed = self.changed_quotes
+                self.changed_quotes = {}
+                forming = {symbol: self.pending_candles.get((symbol, quote["time"] - quote["time"] % 60))
+                           for symbol, quote in changed.items()}
+                await self.broadcast({"type": "quotes", "quotes": changed,
+                                      "forming": forming, "lastTick": self.last_tick})
+
+    async def broadcast(self, message: dict):
+        if self.clients:
+            payload = safe_dumps(message)
+            for client in list(self.clients):
+                with contextlib.suppress(Exception):
+                    await client.send_str(payload)
+
+    async def market_loop(self, generation: int):
+        while self.fyers and generation == self.generation:
+            try:
+                response = await self.call("market_status")
+                statuses = (response.get("marketStatus") or response.get("data") or [])
+                if isinstance(statuses, list):
+                    nse = [x for x in statuses if x.get("exchange") in ("NSE", 10)]
+                    self.market = "open" if any(x.get("status") == "OPEN" for x in nse) else "closed"
+            except Exception as exc:
+                self.error = str(exc)
+            await asyncio.sleep(300)
+
+    async def resolve_future(self):
+        path = LOCAL / "NSE_FO_sym_master.json"
+        today = datetime.now(IST).date().isoformat()
+        download = self.store.meta("master_date") != today or not path.exists()
+        # The master is ~90 MB of JSON: download and parse it in a worker thread.
+        self.future_symbol = await asyncio.to_thread(_master_future, path, download)
+        if download:
+            self.store.put_meta("master_date", today)
+        self.store.put_meta("future_symbol", self.future_symbol)
+        self.store.put_meta("future_resolution_date", today)
+
+    async def fetch_chain(self, target: str | None = None):
+        params = {"symbol": SPOT, "strikecount": 50, "greeks": "1"}
+        chosen = target or self.expiry
+        if chosen and chosen in self.expiry_map:
+            params["timestamp"] = self.expiry_map[chosen]
+        response = await self.call("optionchain", params)
+        data = response.get("data") or {}
+        mapping = {datetime.strptime(item["date"], "%d-%m-%Y").strftime("%d %b %Y").upper(): str(item["expiry"])
+                   for item in sorted(data.get("expiryData", []), key=lambda x: int(x.get("expiry") or 0))
+                   if item.get("date") and item.get("expiry")}
+        if mapping:
+            self.expiry_map = mapping
+        if not self.expiry or self.expiry not in self.expiry_map:
+            self.expiry = next(iter(self.expiry_map), self.expiry)
+        if not self.expiry:
+            raise RuntimeError("FYERS returned no active expiry")
+        chain = normalize_chain(response, chosen if target else self.expiry, int(time.time()))
+        with contextlib.suppress(Exception):
+            chain["intraday"] = await self.intraday_for(chain)
+        self.chains[chain["expiry"]] = chain
+        self.chain_fetched_at[chain["expiry"]] = time.time()
+        if not target or target == self.expiry:
+            self.chain = chain
+        self.store.put_chain(chain, response)
+        self.store.put_meta("selected_expiry", self.expiry)
+        if not self.future_symbol or self.store.meta("future_resolution_date") != datetime.now(IST).date().isoformat():
+            try:
+                await self.resolve_future()
+            except Exception as exc:
+                self.error = f"Futures symbol: {exc}"
+        self.refresh_subscriptions()
+        structure = self.structure()
+        if structure != self.last_structure:
+            # Expiry list, selection or futures contract changed: the browser needs everything.
+            self.last_structure = structure
+            await self.broadcast({"type": "snapshot", "state": self.summary()})
+        else:
+            # Routine refresh: only this expiry's chain and trend (no full-state storm).
+            await self.broadcast({"type": "chain", "expiry": chain["expiry"], "chain": chain,
+                                  "selected": chain["expiry"] == self.expiry,
+                                  "trend": self.store.chain_trend(chain["expiry"])})
+        self.history_wakeup.set()
+
+    async def intraday_for(self, chain: dict) -> dict:
+        """Compare a fresh chain with the session's first snapshot and ~30 minutes ago."""
+        histories = self.__dict__.setdefault("chain_history", {})
+        expiry, now = chain["expiry"], chain["observedAt"]
+        start, end = session_bounds(now)
+        history = histories.get(expiry)
+        if history is None or history["start"] != start:
+            opening, earlier, previous = await asyncio.to_thread(self._load_intraday, expiry, start, end, now)
+            history = {"start": start, "open": opening, "recent": deque([earlier] if earlier else []),
+                       "last": previous}
+            histories[expiry] = history
+        current = _lite(chain)
+        if history["open"] is None and start <= now <= end:
+            history["open"] = current
+        recent = history["recent"]
+        earlier = None
+        for item in recent:
+            if item["t"] <= now - INTRADAY_WINDOW:
+                earlier = item
+        earlier = earlier or (recent[0] if recent else None)
+        if start <= now <= end:
+            recent.append(current)
+        while len(recent) > 1 and recent[1]["t"] <= now - INTRADAY_WINDOW:
+            recent.popleft()
+        previous = history.get("last")
+        previous = previous if previous and previous["t"] < now else None
+        history["last"] = current
+        return intraday_context(chain, history["open"], earlier, previous=previous)
+
+    def _load_intraday(self, expiry: str, start: int, end: int, now: int):
+        opening = self.store.session_snapshot(expiry, start, min(end, now))
+        earlier = self.store.session_snapshot(expiry, start, now - INTRADAY_WINDOW, latest=True)
+        previous = self.store.session_snapshot(expiry, start, now - 1, latest=True)
+        return tuple(_lite(item) if item else None for item in (opening, earlier, previous))
+
+    def due_expiries(self, now: float | None = None) -> list[str]:
+        now = now or time.time()
+        ordered = [expiry for expiry in self.expiry_map if expiry != self.expiry]
+        near = set(list(self.expiry_map)[:NEAR_EXPIRY_COUNT])
+        return [expiry for expiry in ordered
+                if expiry in near or now - self.chain_fetched_at.get(expiry, 0) >= FAR_EXPIRY_INTERVAL - 5]
+
+    async def chain_loop(self, generation: int):
+        while self.fyers and generation == self.generation:
+            try:
+                now = datetime.now(IST)
+                if self.market == "closed" and self.chain and datetime.fromtimestamp(self.chain["observedAt"],IST).date() == now.date():
+                    await asyncio.sleep(60)
+                    continue
+                self.chain_refreshing = True
+                await self.announce_activity()
+                await self.fetch_chain()
+                for expiry in self.due_expiries():
+                    await self.fetch_chain(expiry)
+                self.prune_watches()
+                self.error = ""
+            except Exception as exc:
+                self.error = str(exc)
+                LOG.warning("chain fetch: %s", exc)
+            finally:
+                if self.chain_refreshing:
+                    self.chain_refreshing = False
+                    await self.announce_activity()
+            await asyncio.sleep(CHAIN_INTERVAL)
+
+    async def backfill(self, symbol: str, force: bool = False):
+        if (not symbol or symbol in self.backfilling or not self.fyers or
+                (not force and time.time() - self.last_history_fetch.get(symbol, 0) < 300)):
+            return symbol in self.last_history_success
+        self.backfilling.add(symbol)
+        try:
+            now = int(time.time())
+            earliest = now - HISTORY_LOOKBACK_DAYS * 86400
+            today = datetime.now(IST).date().isoformat()
+            full_key = f"history_deep_audit:{symbol}"
+            end_key = f"history_audit_until:{symbol}"
+            full_due = self.store.meta(full_key) != today
+            last_audit = int(self.store.meta(end_key) or 0)
+            # A daily deep sweep checks the whole three-month range, including old
+            # gaps. Between sweeps, the two-day overlap repairs missed live minutes.
+            from_time = earliest if full_due else max(earliest, min(now - 2 * 86400, last_audit - 3600))
+            cursor = from_time
+            while cursor < now:
+                end = min(cursor + HISTORY_CHUNK_DAYS * 86400, now)
+                response = await self.call("history", {"symbol": symbol, "resolution": "1",
+                    "date_format": "0", "range_from": str(cursor), "range_to": str(end),
+                    "cont_flag": "0"})
+                bars = []
+                for item in response.get("candles", []):
+                    if len(item) >= 6:
+                        bar = dict(zip(("time", "open", "high", "low", "close", "volume"), item[:6]))
+                        if int(bar["time"]) < now - now % 60 and is_market_candle_time(int(bar["time"])):
+                            bars.append(bar)
+                self.store.put_candles(symbol, bars, "history")
+                self.store.put_meta(end_key, str(end))
+                cursor = end
+            self._cache_invalidate(symbol)
+            if full_due:
+                self.store.put_meta(f"history_covered_from:{symbol}", str(earliest))
+                self.store.put_meta(full_key, today)
+            await self.broadcast({"type": "history", "symbol": symbol, "from": from_time})
+            self.last_history_success.add(symbol)
+            return True
+        except Exception as exc:
+            self.error = f"History {symbol}: {exc}"
+            self.history_sync_error = str(exc)
+            LOG.warning(self.error)
+            return False
+        finally:
+            self.last_history_fetch[symbol] = time.time()
+            self.backfilling.discard(symbol)
+
+    async def history_audit_loop(self, generation: int):
+        while self.fyers and generation == self.generation:
+            self.history_wakeup.clear()
+            symbols=sorted(self.wanted_symbols())
+            if any(time.time() - self.last_history_fetch.get(symbol, 0) >= 300 for symbol in symbols):
+                self.history_audit_running = True
+                await self.announce_activity()
+            try:
+                complete = bool(symbols)
+                for symbol in symbols:
+                    if not self.fyers or generation != self.generation:
+                        return
+                    complete = await self.backfill(symbol) and complete
+                if complete:
+                    self.history_sync_at = int(time.time())
+                    self.store.put_meta("history_sync_at", str(self.history_sync_at))
+                    self.history_sync_error = ""
+                    await self.broadcast({"type": "analysis", "direction": self.direction(),
+                                          "realizedVolatility20": realized_volatility_20(
+                                              self.recent_candles(SPOT))})
+            finally:
+                if self.history_audit_running:
+                    self.history_audit_running = False
+                    await self.announce_activity()
+            try:
+                await asyncio.wait_for(self.history_wakeup.wait(), timeout=HISTORY_AUDIT_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+
+    async def refresh_breadth_roster(self):
+        today = datetime.now(IST).date().isoformat()
+        if self.breadth_roster_date == today:
+            return bool(self.breadth_roster)
+        if time.monotonic() - self.breadth_roster_attempt < 1800:
+            return bool(self.breadth_roster)
+        self.breadth_roster_attempt = time.monotonic()
+        try:
+            response = await asyncio.to_thread(requests.get, NIFTY50_CSV_URL, timeout=10,
+                                               headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.nseindia.com/"})
+            response.raise_for_status()
+            symbols = parse_constituents(response.text)
+        except Exception as exc:
+            LOG.info("NIFTY 50 roster refresh deferred; using last verified list: %s", exc)
+            return bool(self.breadth_roster)
+        self.breadth_roster = symbols
+        self.breadth_roster_date = today
+        self.store.put_meta("nifty50_roster", json.dumps(symbols))
+        self.store.put_meta("nifty50_roster_date", today)
+        return True
+
+    async def refresh_breadth_if_idle(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now(IST)
+        market_minutes = now.hour * 60 + now.minute
+        if (not self.fyers or self.market != "open" or self.status_mode() != "live" or
+                not 9 * 60 + 15 <= market_minutes < 15 * 60 + 30 or
+                time.monotonic() - self.breadth_last_attempt < BREADTH_INTERVAL or
+                self.chain_refreshing or self.history_audit_running):
+            return False
+        try:
+            if not await self.refresh_breadth_roster() or not self.breadth_roster:
+                return False
+            # Recheck after NSE's download before taking any FYERS capacity.
+            if self.status_mode() != "live" or self.chain_refreshing or self.history_audit_running or \
+                    not await self.gate.try_acquire_low_priority():
+                return False
+            self.breadth_last_attempt = time.monotonic()
+            response = await asyncio.to_thread(
+                self.fyers.quotes, {"symbols": ",".join(self.breadth_roster)})
+            if response.get("s") != "ok":
+                raise ValueError(response.get("message") or "FYERS breadth quotes unavailable")
+            snapshot = count_breadth(self.breadth_roster, response, int(time.time()))
+            if snapshot["coverage"]:
+                self.breadth = snapshot
+                self.store.put_meta("nifty50_breadth", json.dumps(snapshot))
+                await self.broadcast({"type": "breadth", "breadth": snapshot})
+            return True
+        except Exception as exc:
+            # Breadth is optional. It must never set the main collector error or sync status.
+            self.breadth_last_attempt = time.monotonic() - BREADTH_INTERVAL + 300
+            LOG.info("breadth refresh deferred: %s", exc)
+            return False
+
+    async def breadth_loop(self, generation: int):
+        while self.fyers and generation == self.generation:
+            await self.refresh_breadth_if_idle()
+            await asyncio.sleep(60)
+
+
+collector = Collector()
+
+
+async def state(request):
+    return json_response(collector.summary())
+
+
+async def auth_start(request):
+    if not collector.app_id or not collector.secret:
+        raise web.HTTPBadRequest(text="Set FYERS_APP_ID and FYERS_SECRET_ID before login")
+    collector.auth_state = secrets.token_urlsafe(24)
+    session = fyersModel.SessionModel(client_id=collector.app_id,
+        secret_key=collector.secret, redirect_uri=REDIRECT, response_type="code",
+        state=collector.auth_state, grant_type="authorization_code")
+    raise web.HTTPFound(session.generate_authcode())
+
+
+async def auth_callback(request):
+    if not collector.auth_state or request.query.get("state") != collector.auth_state:
+        raise web.HTTPForbidden(text="Invalid login state")
+    collector.auth_state = ""
+    code = request.query.get("auth_code") or request.query.get("code")
+    if not code:
+        raise web.HTTPBadRequest(text="FYERS did not return an auth code")
+    try:
+        await collector.login(code)
+    except Exception as exc:
+        raise web.HTTPBadRequest(text=f"FYERS login failed: {exc}") from exc
+    raise web.HTTPFound("/")
+
+
+async def history(request):
+    kind = request.query.get("kind")
+    if kind not in ("spot", "future", "vix", "option"):
+        raise web.HTTPBadRequest(text="Invalid chart kind")
+    symbol = {"spot": SPOT, "future": collector.future_symbol, "vix": VIX}.get(kind)
+    if kind == "option":
+        side = request.query.get("side")
+        try:
+            strike = int(request.query.get("strike", ""))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="Invalid strike") from exc
+        expiry = request.query.get("expiry") or collector.expiry
+        chain = collector.chains.get(expiry) or (
+            collector.chain if collector.chain and collector.chain["expiry"] == expiry
+            else await asyncio.to_thread(collector.store.latest_chain, expiry))
+        row = next((r for r in (chain or {}).get("rows", []) if r["strike"] == strike), None)
+        symbol = row.get(side.lower(), {}).get("symbol") if row and side in ("CE", "PE") else ""
+    if not symbol:
+        raise web.HTTPNotFound(text="Contract not available in saved chain")
+    try:
+        since = max(0, int(request.query.get("since") or 0))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Invalid since") from exc
+    if collector.fyers and time.time() - collector.last_history_fetch.get(symbol, 0) > 300:
+        collector.history_wakeup.set()
+    start = max(int(time.time()) - HISTORY_LOOKBACK_DAYS * 86400, since)
+    if symbol in (SPOT, collector.future_symbol):
+        cached = collector.recent_candles(symbol)
+        stored = cached[bisect.bisect_left(cached, start, key=lambda row: row["time"]):]
+    else:
+        stored = await asyncio.to_thread(collector.store.candles, symbol, start)
+    bars = [bar for bar in stored if is_market_candle_time(int(bar["time"]))]
+    pending = [c for (s, _), c in collector.pending_candles.items() if s == symbol and c["time"] >= start]
+    merged = {c["time"]: c for c in bars}
+    merged.update({c["time"]: c for c in pending})
+    return json_response({"symbol": symbol, "candles": list(dict(sorted(merged.items())).values()),
+                          "since": since or None,
+                          "historyComplete": collector.store.meta(f"history_deep_audit:{symbol}") is not None,
+                          "asOf": int(time.time())})
+
+
+async def gex_session(request):
+    expiry = request.query.get("expiry", "")
+    chain = collector.chains.get(expiry) or await asyncio.to_thread(collector.store.latest_chain, expiry)
+    if not chain:
+        raise web.HTTPNotFound(text="Expiry has no saved chain")
+    points = await asyncio.to_thread(collector.store.gex_session, expiry, chain["observedAt"])
+    session_start, session_end = session_bounds(chain["observedAt"])
+    return json_response({"expiry": expiry, "points": points,
+                          "observedAt": chain["observedAt"],
+                          "sessionStart": session_start, "sessionEnd": session_end})
+
+
+TAPE_PAST_CACHE = 12          # past-day tapes kept in memory (they no longer change)
+TAPE_PAST_TTL = 1800          # seconds; a later history audit can still correct old minutes
+
+
+def tape_dates(expiry: str) -> list[str]:
+    """Navigable dates for the tape: the selected expiry's own week (see tape.tape_window)."""
+    cache = collector.__dict__.setdefault("tape_known", {"at": 0.0, "expiries": []})
+    if time.monotonic() - cache["at"] > 600:
+        cache["expiries"], cache["at"] = collector.store.known_expiries(), time.monotonic()
+    saved = collector.store.saved_dates(expiry, int(time.time()) - 14 * 86400)
+    return tape_window(expiry, datetime.fromtimestamp(time.time(), IST).date(), saved, cache["expiries"])
+
+
+def tape_symbols(chain: dict) -> list[str]:
+    """Option symbols for ATM ±10 (rows ±5, broad-spike counts ±10) plus the spot index."""
+    return [row[side]["symbol"] for row in strikes_around(chain, BROAD_STRIKES)
+            for side in ("ce", "pe") if row[side].get("symbol")] + [SPOT]
+
+
+async def tape(request):
+    """Strike × time tape for ATM ±5 strikes of one expiry (spikes counted over ±10), plus spot."""
+    expiry = request.query.get("expiry", "") or collector.expiry
+    try:
+        minutes = int(request.query.get("tf", "5"))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Invalid timeframe") from exc
+    if minutes not in (5, 15):
+        raise web.HTTPBadRequest(text="Timeframe must be 5 or 15 minutes")
+    chain = collector.chains.get(expiry) or await asyncio.to_thread(collector.store.latest_chain, expiry)
+    if not chain:
+        raise web.HTTPNotFound(text="Expiry has no saved chain")
+    dates = await asyncio.to_thread(tape_dates, expiry)
+    latest_start, latest_end = session_bounds(chain["observedAt"])
+    latest_day = datetime.fromtimestamp(latest_start, IST).date().isoformat()
+    if latest_day not in dates:
+        dates = sorted(set(dates) | {latest_day})
+    requested = request.query.get("date") or latest_day
+    if requested not in dates:
+        raise web.HTTPBadRequest(text="Date outside this expiry's tape window")
+    past = requested != latest_day
+    if past:
+        key = (expiry, requested, minutes)
+        store = collector.__dict__.setdefault("tape_past", {})
+        hit = store.get(key)
+        if hit and time.monotonic() - hit[0] < TAPE_PAST_TTL:
+            return json_response({**hit[1], "dates": dates})
+        noon = int(datetime.fromisoformat(requested).replace(hour=12, tzinfo=IST).timestamp())
+        start, end = session_bounds(noon)
+        day_chain = await asyncio.to_thread(collector.store.session_snapshot, expiry, start, end, True)
+        if not day_chain:
+            raise web.HTTPNotFound(text="No saved chain for that date")
+        series = await asyncio.to_thread(collector.store.session_oi_compact, expiry, start, end)
+        symbols = tape_symbols(day_chain)
+        candles = await asyncio.to_thread(collector.store.candles_between, symbols, start, end + 60)
+        payload = await asyncio.to_thread(build_tape, day_chain, candles, series, start, end, minutes,
+                                          spot_symbol=SPOT)
+        payload.update(date=requested, past=True)
+        store[key] = (time.monotonic(), payload)
+        while len(store) > TAPE_PAST_CACHE:
+            store.pop(min(store, key=lambda item: store[item][0]))
+        return json_response({**payload, "dates": dates})
+    start, end = latest_start, latest_end
+    cache = collector.__dict__.setdefault("tape_oi", {})
+    entry = cache.get(expiry)
+    if entry is None or entry["start"] != start:
+        entry = {"start": start, "series": [], "last": -1}
+        cache[expiry] = entry
+    fresh = await asyncio.to_thread(collector.store.session_oi_compact, expiry, start, end, entry["last"])
+    if fresh:
+        entry["series"].extend(fresh)
+        entry["last"] = fresh[-1][0]
+    symbols = tape_symbols(chain)
+    candles = await asyncio.to_thread(collector.store.candles_between, symbols, start, end + 60)
+    for (symbol, minute), candle in list(collector.pending_candles.items()):
+        if symbol in candles and start <= minute < end:
+            bars = candles[symbol]
+            if bars and bars[-1]["time"] == minute:
+                bars[-1] = candle
+            elif not bars or bars[-1]["time"] < minute:
+                bars.append(candle)
+    payload = await asyncio.to_thread(build_tape, chain, candles, entry["series"], start,
+                                      int(time.time()), minutes, spot_symbol=SPOT)
+    payload.update(date=latest_day, past=False, dates=dates)
+    return json_response(payload)
+
+
+async def chain_session(request):
+    """Straddle, expected move, ATM IV, PCR and max pain through the latest session."""
+    expiry = request.query.get("expiry", "")
+    chain = collector.chains.get(expiry) or await asyncio.to_thread(collector.store.latest_chain, expiry)
+    if not chain:
+        raise web.HTTPNotFound(text="Expiry has no saved chain")
+    rows = await asyncio.to_thread(collector.store.chain_session, expiry, chain["observedAt"])
+    session_start, session_end = session_bounds(chain["observedAt"])
+    keys = ("observedAt", "spot", "atm", "straddle", "atmIv", "pcr", "nearOi", "maxPain", "maxCeOi", "maxPeOi", "future")
+    points = [{("time" if key == "observedAt" else key): row.get(key) for key in keys} for row in rows]
+    return json_response({"expiry": expiry, "points": points, "observedAt": chain["observedAt"],
+                          "sessionStart": session_start, "sessionEnd": session_end})
+
+
+async def select_expiry(request):
+    body = await request.json()
+    expiry = body.get("expiry")
+    if expiry not in collector.expiry_map:
+        raise web.HTTPBadRequest(text="Expiry not available")
+    collector.expiry = expiry
+    collector.store.put_meta("selected_expiry", expiry)
+    if collector.fyers:
+        await collector.fetch_chain()
+    return json_response(collector.summary())
+
+
+async def watch_contract(request):
+    body = await request.json()
+    expiry, side = body.get("expiry"), body.get("side")
+    try:
+        strike = int(body.get("strike"))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid strike") from exc
+    chain = collector.chains.get(expiry) or collector.store.latest_chain(expiry)
+    row = next((r for r in (chain or {}).get("rows", []) if r["strike"] == strike), None)
+    symbol = row.get(side.lower(), {}).get("symbol") if row and side in ("CE", "PE") else ""
+    if not symbol:
+        raise web.HTTPNotFound(text="Contract unavailable")
+    collector.watched.add(symbol)
+    if symbol in collector.watch_order:
+        collector.watch_order.remove(symbol)
+    collector.watch_order.append(symbol)
+    collector.store.put_meta("watched_symbols", json.dumps(collector.watch_order))
+    collector.refresh_subscriptions()
+    collector.history_wakeup.set()
+    return web.json_response({"symbol": symbol})
+
+
+async def stream(request):
+    ws = web.WebSocketResponse(heartbeat=20)
+    await ws.prepare(request)
+    collector.clients.add(ws)
+    await ws.send_str(safe_dumps({"type": "snapshot", "state": collector.summary()}))
+    try:
+        async for message in ws:
+            if message.type == WSMsgType.ERROR:
+                break
+    finally:
+        collector.clients.discard(ws)
+    return ws
+
+
+async def index(request):
+    return web.FileResponse(ROOT / "dist" / "index.html")
+
+
+async def news(request):
+    return web.json_response(await request.app[NEWS_CACHE_KEY].snapshot())
+
+
+async def backfill_summaries():
+    with contextlib.suppress(Exception):
+        created = await asyncio.to_thread(collector.store.ensure_recent_summaries)
+        if created:
+            LOG.info("created %d chain summaries for the latest saved session", created)
+
+
+async def startup(app):
+    collector.loop = asyncio.get_running_loop()
+    collector.tasks.append(asyncio.create_task(collector.flush_loop()))
+    collector.tasks.append(asyncio.create_task(collector.load_token()))
+    collector.tasks.append(asyncio.create_task(backfill_summaries()))
+
+
+async def shutdown(app):
+    """Runs first on Ctrl+C. Browser live-update sockets never end on their own, and aiohttp
+    waits for open handlers before exiting, so close them (and stop the loops) right away."""
+    for task in collector.tasks + collector.feed_tasks:
+        task.cancel()
+    if collector.socket:
+        with contextlib.suppress(Exception):
+            collector.socket.close_connection()
+    clients = list(collector.clients)
+    collector.clients.clear()
+    for ws in clients:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(code=WSCloseCode.GOING_AWAY, message=b"server shutdown"), 2)
+
+
+async def cleanup(app):
+    for task in collector.tasks + collector.feed_tasks:
+        task.cancel()
+    if collector.socket:
+        with contextlib.suppress(Exception):
+            collector.socket.close_connection()
+
+
+@web.middleware
+async def revalidate_static(request, handler):
+    """App files must be re-checked on every load (a cheap 304 when unchanged); otherwise the
+    browser can keep running an old module such as tape.js after the files are updated."""
+    response = await handler(request)
+    if not request.path.startswith("/api/") and isinstance(response, web.StreamResponse):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
+def make_app():
+    app = web.Application(middlewares=[revalidate_static])
+    app[NEWS_CACHE_KEY] = NewsCache()
+    app.router.add_get("/api/state", state)
+    app.router.add_get("/api/auth/start", auth_start)
+    app.router.add_get("/api/auth/callback", auth_callback)
+    app.router.add_get("/api/history", history)
+    app.router.add_get("/api/gex-session", gex_session)
+    app.router.add_get("/api/chain-session", chain_session)
+    app.router.add_get("/api/tape", tape)
+    app.router.add_get("/api/news", news)
+    app.router.add_post("/api/selection", select_expiry)
+    app.router.add_post("/api/watch", watch_contract)
+    app.router.add_get("/api/stream", stream)
+    app.router.add_get("/", index)
+    app.router.add_static("/", ROOT / "dist")
+    app.on_startup.append(startup)
+    app.on_shutdown.append(shutdown)
+    app.on_cleanup.append(cleanup)
+    return app
+
+
+def ensure_port_free(port: int):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            raise SystemExit(f"Port {port} is already in use. Stop the existing Terminal service "
+                             "or set TERMINAL_PORT to another port.") from None
+
+
+if __name__ == "__main__":
+    LOCAL.mkdir(exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.FileHandler(LOCAL / "terminal.log"), logging.StreamHandler()])
+    ensure_port_free(PORT)
+    # Short grace period: requests in flight get a few seconds, not aiohttp's default 60.
+    web.run_app(make_app(), host="127.0.0.1", port=PORT, print=lambda line: LOG.info(line),
+                shutdown_timeout=5)

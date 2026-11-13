@@ -1,0 +1,16 @@
+preview.png
+*.zip
+.local/
+__pycache__/
+*.pyc
+
+# Runtime logs and browser preview profiles are local artifacts.
+*.log
+edge-preview-profile/
+
+# Archives, scratch output and tool folders stay local.
+*.7z
+output/
+tmp/
+_indicator_task/
+.openai/

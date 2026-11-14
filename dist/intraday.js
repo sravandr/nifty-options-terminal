@@ -1,12 +1,11 @@
 // Intraday option analytics from FYERS socket order flow and saved chain snapshots.
 // Every value here is a market measurement or a heuristic, not a trade signal.
-import { ATM, FUTURE, SPOT, fmt, marketStatus, optionQuote } from './data.js';
+import { ATM, FUTURE, SPOT, compactAmount, fmt, marketStatus, optionQuote } from './data.js';
 import { CLOSE_MINUTE, OPEN_MINUTE, SESSION_MINUTES, sessionOpen } from './session.js';
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 // K / L / Cr (en-IN's compact notation writes thousands as "T", which reads like trillion).
-const compact = { format: value => { const abs = Math.abs(value);
-  return abs >= 1e7 ? `${fmt(value / 1e7, 2)}Cr` : abs >= 1e5 ? `${fmt(value / 1e5, 1)}L` : abs >= 1e3 ? `${fmt(value / 1e3, 1)}K` : fmt(value, 0); } };
+const compact = { format: compactAmount };
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const num = value => (value === null || value === undefined || value === '') ? NaN : Number(value);
 const signed = (value, digits = 1, suffix = '') => finite(value) ? `${value > 0 ? '+' : value < 0 ? '−' : ''}${fmt(Math.abs(value), digits)}${suffix}` : '—';

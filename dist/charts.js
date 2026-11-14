@@ -1,4 +1,4 @@
-import { SPOT, candles, candleChangeIndex, fmt, gexSnapshot, marketStatus } from './data.js';
+import { SPOT, candles, candleChangeIndex, compactAmount, fmt, gexSnapshot, marketStatus } from './data.js';
 import { createIndicatorRunner, sessionDay } from './indicators.js';
 import { CLOSE_MINUTE, OPEN_MINUTE, barCloseTime, frameSeconds, istMinute } from './session.js';
 export { barCloseTime };
@@ -107,10 +107,7 @@ function updateStudyLegend(inst){
 }
 
 const PROFILE_COLORS={ce:['#e17178','#ffa4a9'],pe:['#26b99a','#6fe6c8']};
-export function profileAmount(value){
-  const abs=Math.abs(value),sign=value<0?'−':'';
-  return abs>=1e7?`${sign}${fmt(abs/1e7,2)}Cr`:abs>=1e5?`${sign}${fmt(abs/1e5,1)}L`:abs>=1e3?`${sign}${fmt(abs/1e3,1)}K`:`${sign}${fmt(abs,0)}`;
-}
+export const profileAmount=compactAmount;
 /**
  * OI/volume bars at the right edge. When the profile carries a comparison baseline,
  * growth since the baseline is a brighter tip and a decline is a dashed outline to the

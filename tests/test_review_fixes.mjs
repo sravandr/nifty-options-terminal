@@ -184,3 +184,48 @@ test('session VWAP uses 09:15-15:40 and ignores pre-open bars', async () => {
   const { values } = sessionVwap(minutes, minutes, '1m');
   assert.deepEqual(values, [null, 100, 175]);
 });
+
+// Step 9 (M8) ------------------------------------------------------------------
+test('one compact formatter writes thousands, lakhs and crores', async () => {
+  const { compactAmount, short } = await import('../dist/data.js');
+  assert.deepEqual([950, 15300, -250000, 7500000, 17300000, 0].map(compactAmount), ['950', '15.3K', '−2.5L', '75.0L', '1.73Cr', '0']);
+  assert.deepEqual([compactAmount(null), compactAmount(NaN), compactAmount(undefined)], ['—', '—', '—']);
+  assert.equal(short, compactAmount);
+  const { profileAmount } = await import('../dist/charts.js');
+  const { amount } = await import('../dist/tape.js');
+  const { compactOi } = await import('../dist/strike-oi.js');
+  for (const format of [profileAmount, amount, compactOi]) assert.equal(format(-1234567), '−12.3L');
+});
+
+test('OI shading and change bars scale to the largest value on screen, not a demo-sized constant', async () => {
+  const { scaleShare } = await import('../dist/data.js');
+  assert.deepEqual([scaleShare(5e6, 1e7), scaleShare(-2e7, 1e7), scaleShare(5, 0), scaleShare(null, 10)], [.5, 1, 0, 0]);
+  // FYERS OI is in units: millions near ATM.
+  const strikes = [24900, 24950, 25000, 25050, 25100, 25150, 25200];
+  const leg = (side, strike, i) => ({ side, strike, expiry: 'E1', symbol: `S${strike}${side}`, ltp: 100, bid: 99, ask: 101,
+    oi: (i + 1) * 1e6, oiChange: (i - 3) * 4e5, volume: 10, iv: 12, delta: side === 'CE' ? .5 : -.5, theta: -9 });
+  const chain = { expiry: 'E1', observedAt: minute, spot: 25040, atm: 25050, rows: strikes.map((strike, i) => ({ strike, ce: leg('CE', strike, i), pe: leg('PE', strike, i) })),
+    gex: { levels: [], profile: [] }, analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' } };
+  const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1'], quotes: {}, futureSymbol: 'F', trends: {} };
+  setLiveState(feed);
+  const root = { innerHTML: '', addEventListener() {} }, events = new Map();
+  globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root,
+    querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+  globalThis.window = { innerWidth: 1920, addEventListener: (event, handler) => events.set(event, handler) };
+  globalThis.location = { hash: '#/option-chain', protocol: 'http:', host: '127.0.0.1:4174' };
+  globalThis.fetch = async url => String(url) === '/api/state' ? { ok: true, json: async () => feed } : { ok: false, status: 503, text: async () => '' };
+  globalThis.WebSocket = class { constructor() { this.readyState = 1; } };
+  await import('../dist/app.js?oi-scale-test');
+  await new Promise(resolve => setImmediate(resolve));
+  const heats = [...root.innerHTML.matchAll(/--heat:([\d.]+)/g)].map(match => Number(match[1]));
+  assert.ok(heats.length >= 14);
+  assert.equal(Math.max(...heats), .23);                     // the largest OI on screen gets full shading
+  assert.ok(Math.min(...heats) < .05, `smallest heat ${Math.min(...heats)}`);   // 1M of 7M
+  assert.match(root.innerHTML, />70\.0L</);                  // 7,000,000, not "7000.0K"
+  location.hash = '#/analytics'; events.get('hashchange')();
+  const widths = [...root.innerHTML.matchAll(/oi-bar-left"><span style="width:([\d.]+)%/g)].map(match => Number(match[1]));
+  assert.equal(widths.length, 7);
+  assert.equal(Math.max(...widths), 100);
+  assert.ok(widths.filter(width => width === 100).length <= 2, `widths ${widths}`);   // only the largest change fills the bar
+  assert.ok(widths.includes(0));
+});

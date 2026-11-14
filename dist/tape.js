@@ -1,7 +1,7 @@
 // Options tape: ATM ±5 strikes × time. One row per strike with CE volume drawn up from the
 // centre line and PE volume drawn down; colour is the bucket's premium direction and an amber
 // cap marks a volume spike. LTP / Chg / Chg% show the same grid as tinted numbers.
-import { fmt, marketStatus } from './data.js';
+import { compactAmount, fmt, marketStatus } from './data.js';
 
 const STORAGE_KEY = 'terminal-tape-v1';
 const OPTIONS = {
@@ -25,11 +25,7 @@ const finite = value => typeof value === 'number' && Number.isFinite(value);
 // Cached formatters: building an Intl formatter per cell (toLocaleString) made text modes ~10× slower.
 const formatters = [0, 1, 2].map(digits => new Intl.NumberFormat('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits }));
 const num = (value, digits = 2) => formatters[digits].format(value);
-export function amount(value) {
-  if (!finite(value)) return '—';
-  const abs = Math.abs(value), sign = value < 0 ? '−' : '';
-  return abs >= 1e7 ? `${sign}${fmt(abs / 1e7, 2)}Cr` : abs >= 1e5 ? `${sign}${fmt(abs / 1e5, 1)}L` : abs >= 1e3 ? `${sign}${fmt(abs / 1e3, 1)}K` : `${sign}${fmt(abs, 0)}`;
-}
+export const amount = compactAmount;
 const clockFormat = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
 const clockText = seconds => clockFormat.format(seconds * 1000);
 const clock = seconds => new Date(seconds * 1000).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });

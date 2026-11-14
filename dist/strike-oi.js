@@ -1,11 +1,9 @@
 // Session OI for the current ATM and three strikes on each side, from saved chain summaries.
+import { compactAmount } from './data.js';
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const number = (value, digits = 0) => new Intl.NumberFormat('en-IN', {minimumFractionDigits: digits, maximumFractionDigits: digits}).format(value);
 // K / L / Cr; en-IN's own compact notation writes thousands as "T".
-export const compactOi = value => {
-  const abs = Math.abs(value), sign = value < 0 ? '−' : '';
-  return sign + (abs >= 1e7 ? `${number(abs / 1e7, 2)}Cr` : abs >= 1e5 ? `${number(abs / 1e5, 1)}L` : abs >= 1e3 ? `${number(abs / 1e3, 1)}K` : number(abs));
-};
+export const compactOi = compactAmount;
 const signedOi = value => !finite(value) ? '—' : value === 0 ? '0' : `${value > 0 ? '+' : ''}${compactOi(value)}`;
 const clock = seconds => new Date(seconds * 1000).toLocaleTimeString('en-IN', {timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false});
 const GAP = 12 * 60;

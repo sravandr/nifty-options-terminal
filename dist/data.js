@@ -13,7 +13,15 @@ export let AS_OF = '25 Sep 2026 · 15:24 IST';
 export const TIMEFRAMES = ['1m','5m','15m','1h','1D'];
 // A missing value prints as a dash; it must never throw or print "null".
 export const fmt = (n,d=2) => n===null||n===undefined||Number.isNaN(n)?'—':n.toLocaleString('en-IN',{minimumFractionDigits:d,maximumFractionDigits:d});
-export const short = n => n===null||n===undefined||Number.isNaN(n)?'—':`${n<0?'−':''}${(Math.abs(n)/1000).toFixed(1)}K`;
+/** The one compact number format: thousands (K), lakhs (L), crores (Cr); a dash when missing. */
+export function compactAmount(value){
+  if(typeof value!=='number'||!Number.isFinite(value))return '—';
+  const abs=Math.abs(value),sign=value<0?'−':'';
+  return abs>=1e7?`${sign}${fmt(abs/1e7,2)}Cr`:abs>=1e5?`${sign}${fmt(abs/1e5,1)}L`:abs>=1e3?`${sign}${fmt(abs/1e3,1)}K`:`${sign}${fmt(abs,0)}`;
+}
+export const short = compactAmount;
+/** Size of a value relative to the largest one shown (0–1), for shading and bar lengths. */
+export const scaleShare=(value,max)=>Number.isFinite(value)&&value!==null&&max>0?Math.min(1,Math.abs(value)/max):0;
 const round=(n,d=2)=>Number(n.toFixed(d));
 const expiryWeight=e=>Math.max(0,fixtureExpiries.indexOf(e));
 

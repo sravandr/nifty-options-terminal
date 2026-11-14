@@ -248,12 +248,14 @@ export function loadedSeries(){
 export const lastLiveCandleTime=(kind,expiry,side,strike)=>liveBars.get(key(kind,expiry,side,strike))?.bars.at(-1)?.time??null;
 export const hasLiveCandles=(kind,expiry,side,strike)=>liveBars.has(key(kind,expiry,side,strike));
 export const liveHistoryComplete=(kind,expiry,side,strike)=>liveBars.get(key(kind,expiry,side,strike))?.historyComplete===true;
+// A live bid or ask of 0 means the book has none: show it. Only a field the socket did not send keeps the chain's value.
+const liveSide=(live,saved)=>live===null||live===undefined||live===''||!Number.isFinite(Number(live))?saved:Number(live);
 export function optionQuote(side,strike,expiry){
   const chain=feed?.chains?.[expiry]||(feed?.chain?.expiry===expiry?feed.chain:null);
   if(chain){
     const row=chain.rows.find(r=>r.strike===Number(strike));
     if(row){const value={...row[side.toLowerCase()]},quote=feed.quotes?.[value.symbol];
-      if(quote){value.ltp=quote.ltp;value.bid=Number(quote.bid)||value.bid;value.ask=Number(quote.ask)||value.ask}
+      if(quote){value.ltp=quote.ltp;value.bid=liveSide(quote.bid,value.bid);value.ask=liveSide(quote.ask,value.ask)}
       return value}
   }
   // Demo fixtures are for demo mode only. With a live feed, an unknown contract has no data.

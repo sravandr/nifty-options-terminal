@@ -501,5 +501,32 @@ class ClockSkewTests(unittest.TestCase):
             asyncio.run(run(store))
 
 
+class ChainValueTests(unittest.TestCase):
+    """Step 13 (L13): ATM IV with one side missing, and a chain without a spot price."""
+
+    @staticmethod
+    def response(ce_iv=12, pe_iv=12, spot=25010):
+        response = chain_response("13 OCT 2026")
+        for leg in response["data"]["optionsChain"]:
+            if leg.get("strike_price") == 25000:
+                leg["greeks"]["iv"] = ce_iv if leg["option_type"] == "CE" else pe_iv
+        if spot is None:
+            response["data"]["optionsChain"] = [leg for leg in response["data"]["optionsChain"] if leg["option_type"]]
+        return response
+
+    def test_atm_iv_uses_only_the_sides_that_have_an_iv(self):
+        from analytics import normalize_chain
+        atm_iv = lambda **kw: normalize_chain(self.response(**kw), "13 OCT 2026", 1_800_000_000)["analytics"]["atmIv"]
+        self.assertEqual(atm_iv(ce_iv=12, pe_iv=14), 13)
+        self.assertEqual(atm_iv(ce_iv=0, pe_iv=14), 14)        # was 7: half the real IV
+        self.assertEqual(atm_iv(ce_iv=12, pe_iv=0), 12)
+        self.assertEqual(atm_iv(ce_iv=0, pe_iv=0), 0)
+
+    def test_a_chain_without_a_spot_price_is_rejected(self):
+        from analytics import normalize_chain
+        with self.assertRaisesRegex(ValueError, "spot"):
+            normalize_chain(self.response(spot=None), "13 OCT 2026", 1_800_000_000)
+
+
 if __name__ == "__main__":
     unittest.main()

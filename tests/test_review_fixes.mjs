@@ -321,3 +321,12 @@ test('chart header price has one source: the live quote, else the last candle; b
   assert.equal(header('India VIX'), '13.25');           // no quote: the last candle
   assert.match(root.innerHTML, /Basis <b class="negative">−?-?10\.50<\/b>/);
 });
+
+// Step 13 (L14) ----------------------------------------------------------------
+test('a live bid or ask of zero is shown as zero, not replaced by the old chain value', async () => {
+  const { optionQuote } = await import('../dist/data.js');
+  liveState({ quotes: { S25050CE: { symbol: 'S25050CE', ltp: 98, bid: 0, ask: 97.5 }, S25050PE: { symbol: 'S25050PE', ltp: 88, bid: null, ask: undefined } } });
+  const ce = optionQuote('CE', 25050, 'E1'), pe = optionQuote('PE', 25050, 'E1');
+  assert.deepEqual([ce.ltp, ce.bid, ce.ask], [98, 0, 97.5]);      // no bid in the book
+  assert.deepEqual([pe.ltp, pe.bid, pe.ask], [88, 89, 91]);       // the socket sent no bid/ask: keep the chain's
+});

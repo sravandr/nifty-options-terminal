@@ -158,7 +158,8 @@ def normalize_chain(response: dict, expiry: str, observed_at: int, lot_size: int
     if not rows:
         raise ValueError("FYERS returned no paired option strikes")
     if not spot:
-        spot = rows[len(rows) // 2]["strike"]
+        # Without the underlying price, ATM, gamma and every level would be guesses.
+        raise ValueError("FYERS chain has no spot price; snapshot discarded")
     atm = min(rows, key=lambda row: abs(row["strike"] - spot))["strike"]
     # FYERS rounds gamma to 3 decimals (ATM 0.00098 arrives as 0.001; 0.00036 as 0).
     # Recompute it from FYERS' own IV with zero-rate Black–Scholes; keep FYERS' value as gammaFyers.
@@ -183,7 +184,7 @@ def normalize_chain(response: dict, expiry: str, observed_at: int, lot_size: int
     skew_pe = min((r["pe"] for r in rows if r["pe"]["delta"] < 0),
                   key=lambda x: abs(x["delta"] + .25), default=None)
     analytics = {
-        "atmIv": (atm_row["ce"]["iv"] + atm_row["pe"]["iv"]) / 2,
+        "atmIv": _mean_positive(atm_row["ce"]["iv"], atm_row["pe"]["iv"]),
         "nearCeOiChange": sum(r["ce"]["oiChange"] for r in near),
         "nearPeOiChange": sum(r["pe"]["oiChange"] for r in near),
         "skew": (skew_pe["iv"] - skew_ce["iv"]) if skew_ce and skew_pe else None,
@@ -198,6 +199,12 @@ def normalize_chain(response: dict, expiry: str, observed_at: int, lot_size: int
             "vix": _number((data.get("indiavixData") or {}).get("ltp")),
             "atm": atm, "rows": rows, "gex": gex, "analytics": analytics, "future": future,
             "lotSize": lot_size}
+
+
+def _mean_positive(*values: float) -> float:
+    """Mean of the values that are present (> 0); 0 when none is. A missing IV must not halve the other."""
+    present = [value for value in values if value > 0]
+    return sum(present) / len(present) if present else 0.0
 
 
 def _gamma(strike: float, spot: float, iv: float, years: float) -> float:

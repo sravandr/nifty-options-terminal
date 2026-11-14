@@ -346,5 +346,89 @@ class SessionCalendarTests(unittest.TestCase):
         self.assertEqual(tape["rows"][0]["ce"]["cells"][76][4], 7)               # the 15:35 bucket
 
 
+def futures_sessions(days, today_minutes, open_volume=1000, quiet_volume=100, today_open_volume=None):
+    """1m futures candles: `days` full earlier sessions (heavy first 5 minutes) and the first minutes of today.
+
+    days/today are (year, month, day) tuples. Price drifts up 3 points a minute so the bar direction is positive.
+    """
+    bars = []
+    *earlier, today = days
+    for index, day in enumerate(days):
+        start = int(datetime(*day, 9, 15, tzinfo=IST).timestamp())
+        count = today_minutes if day == today else 385
+        for minute in range(count):
+            heavy = open_volume if day != today or today_open_volume is None else today_open_volume
+            price = 25000 + index * 10 + minute * 3
+            bars.append({"time": start + minute * 60, "open": price, "high": price + 3, "low": price - 1,
+                         "close": price + 3, "volume": heavy if minute < 5 else quiet_volume})
+    return bars
+
+
+WEEK = [(2026, 11, 2), (2026, 11, 3), (2026, 11, 4), (2026, 11, 5), (2026, 11, 6)]
+MONDAY = (2026, 11, 9)
+
+
+class VolumeBaselineTests(unittest.TestCase):
+    """Step 8 (M7): volume is compared with the same 5-minute slot of earlier sessions."""
+
+    def test_monday_opening_bar_is_scored_against_last_weeks_opening_bars(self):
+        from analytics import directional_meter
+        future = futures_sessions(WEEK + [MONDAY], today_minutes=6)
+        now = int(datetime(*MONDAY, 9, 21, 5, tzinfo=IST).timestamp())
+        factor = next(f for f in directional_meter([], future, now=now)["factors"] if f["key"] == "volume")
+        # 5 x 1000 today against an average of 5 x 1000 at 09:15 on the five earlier sessions.
+        self.assertIsNotNone(factor["score"], factor["evidence"])
+        self.assertIn("1.00×", factor["evidence"])
+        self.assertIn("same time", factor["evidence"])
+        self.assertEqual(factor["score"], 4)          # up bar on ordinary volume: mild, not a spike
+
+    def test_an_ordinary_open_is_not_a_spike_against_yesterdays_afternoon(self):
+        from analytics import volume_baseline, _completed
+        future = futures_sessions(WEEK + [MONDAY], today_minutes=6)
+        now = int(datetime(*MONDAY, 9, 21, 5, tzinfo=IST).timestamp())
+        five = _completed(future, 5, now)
+        average, label = volume_baseline(five, five[-1]["time"])
+        self.assertEqual(average, 5000)
+        self.assertIn("5 sessions", label)
+        # A truly heavy open still reads as heavy.
+        heavy = _completed(futures_sessions(WEEK + [MONDAY], today_minutes=6, today_open_volume=3000), 5, now)
+        self.assertEqual(heavy[-1]["volume"] / volume_baseline(heavy, heavy[-1]["time"])[0], 3.0)
+
+    def test_falls_back_to_prior_bars_counted_across_sessions_when_history_is_short(self):
+        from analytics import volume_baseline, _completed
+        future = futures_sessions([(2026, 11, 6), MONDAY], today_minutes=6)      # one earlier session only
+        now = int(datetime(*MONDAY, 9, 21, 5, tzinfo=IST).timestamp())
+        five = _completed(future, 5, now)
+        average, label = volume_baseline(five, five[-1]["time"])
+        self.assertEqual(average, 500)                 # Friday's last 20 bars: 5 x 100
+        self.assertIn("prior 20 bars", label)
+        self.assertEqual(volume_baseline(five[-3:], five[-1]["time"], fallback_minimum=10), (None, None))
+
+    def test_setups_use_the_same_baseline(self):
+        from setups import Context
+        future = futures_sessions(WEEK + [MONDAY], today_minutes=6)
+        now = int(datetime(*MONDAY, 9, 21, 5, tzinfo=IST).timestamp())
+        context = Context([], future, None, None, now)
+        bar_time = int(datetime(*MONDAY, 9, 15, tzinfo=IST).timestamp())
+        self.assertEqual(context.volume_ratio(bar_time), 1.0)
+        self.assertIn("same time", context.volume_check(bar_time, 1.3)["detail"])
+        self.assertFalse(context.volume_check(bar_time, 1.3)["ok"])
+
+    def test_collector_gives_the_calculations_enough_sessions(self):
+        collector = Collector.__new__(Collector)
+        collector.chain, collector.future_symbol = {"expiry": "17 NOV 2026", "rows": []}, "FUT"
+        asked = []
+
+        def recent_candles(symbol, days=93):
+            asked.append((symbol, days))
+            return []
+        collector.recent_candles = recent_candles
+        collector.direction(None, 1_800_000_000)
+        collector.setup_snapshot({"factors": []}, 1_800_000_000)
+        future_days = [days for symbol, days in asked if symbol == "FUT"]
+        self.assertEqual(len(future_days), 2)
+        self.assertTrue(all(days >= 10 for days in future_days), future_days)   # covers 5 sessions plus weekends and holidays
+
+
 if __name__ == "__main__":
     unittest.main()

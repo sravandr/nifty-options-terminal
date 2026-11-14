@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from analytics import directional_meter  # noqa: E402
+from analytics import FUTURE_LOOKBACK_DAYS, directional_meter  # noqa: E402
 from market_session import CLOSE_MINUTE, IST_OFFSET, OPEN_MINUTE, SESSION_MINUTES, minute_of_day  # noqa: E402
 from setups import evaluate_setups, signal_outcome, summarize_signals  # noqa: E402
 from store import decode_payload  # noqa: E402
@@ -145,7 +145,7 @@ def replay_day(db, day: date, spot: list[dict], spot_times: list[int], futures: 
         info["skipped"] = "No futures candles"
         return [], info
     info["future"] = future_symbol
-    future = [bar for bar in futures[future_symbol] if start - 2 * 86400 <= bar["time"] < end]
+    future = [bar for bar in futures[future_symbol] if start - FUTURE_LOOKBACK_DAYS * 86400 <= bar["time"] < end]
     future_times = [bar["time"] for bar in future]
     summary_times = [item["observedAt"] for item in summaries]
     symbols = symbol_map(db, expiry, day)
@@ -217,7 +217,7 @@ def run(db_path: Path, days: int, out: Path, progress: Path | None = None, today
     sessions = session_days(spot, days, today)
     futures = {}
     if sessions:
-        lo, hi = day_bounds(sessions[0])[0] - 3 * 86400, day_bounds(sessions[-1])[1]
+        lo, hi = day_bounds(sessions[0])[0] - (FUTURE_LOOKBACK_DAYS + 1) * 86400, day_bounds(sessions[-1])[1]
         for symbol in future_symbols(sessions[0], sessions[-1]):
             bars = candles(db, symbol, lo, hi)
             if bars:

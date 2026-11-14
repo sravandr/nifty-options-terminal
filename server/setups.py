@@ -11,7 +11,7 @@ import math
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from analytics import _completed, _daily_sessions, _ema, _number
+from analytics import FUTURE_LOOKBACK_DAYS, _completed, _daily_sessions, _ema, _number, volume_baseline
 from market_session import SESSION_MINUTES, minute_of_day as _minute_of_day, session_start
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -122,7 +122,8 @@ class Context:
         closes = [bar["close"] for bar in history_five]
         self.ema20 = _ema(closes, 20) if len(closes) >= 24 else None
         self.future_five = {bar["time"]: bar for bar in _completed(
-            [bar for bar in future_1m if int(bar["time"]) >= start - 2 * 86400], 5, now)}
+            [bar for bar in future_1m if int(bar["time"]) >= start - FUTURE_LOOKBACK_DAYS * 86400], 5, now)}
+        self.future_five_list = [self.future_five[key] for key in sorted(self.future_five)]
         self.spot = self.five[-1]["close"] if self.five else None
         prior = [day for day in _daily_sessions(recent, start) if day["date"] < datetime.fromtimestamp(start, IST).date()
                  and day["count"] >= 300]
@@ -180,18 +181,20 @@ class Context:
         return _check("Room to next level", room >= need, detail), room
 
     def volume_ratio(self, time: int) -> float | None:
+        return self._volume(time)[0]
+
+    def _volume(self, time: int) -> tuple[float | None, str | None]:
+        """(ratio, baseline label): the same baseline as the direction score's volume factor."""
         bar = self.future_five.get(time)
         if not bar or bar["volume"] <= 0:
-            return None
-        prior = [item["volume"] for key, item in sorted(self.future_five.items()) if key < time and item["volume"] > 0][-20:]
-        if len(prior) < 10:
-            return None
-        return bar["volume"] / (sum(prior) / len(prior))
+            return None, None
+        average, basis = volume_baseline(self.future_five_list, time, fallback_minimum=10)
+        return (bar["volume"] / average, basis) if average else (None, None)
 
     def volume_check(self, time: int, minimum: float) -> dict:
-        ratio = self.volume_ratio(time)
+        ratio, basis = self._volume(time)
         return _check(f"Futures volume ≥ {minimum:g}× average", None if ratio is None else ratio >= minimum,
-                      "Needs 10+ completed futures 5m bars" if ratio is None else f"{ratio:.2f}× prior 20 bars")
+                      "Needs saved futures 5m bars from earlier sessions" if ratio is None else f"{ratio:.2f}× {basis}")
 
 
 def _ready(checks: list[dict]) -> bool:

@@ -26,7 +26,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
 
-from analytics import _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20, session_strike_oi
+from analytics import FUTURE_LOOKBACK_DAYS, _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20, session_strike_oi
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
 from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
@@ -356,7 +356,7 @@ class Collector:
         now = int(now or time.time())
         if spot_history is None:
             spot_history = self.recent_candles(SPOT)
-        return directional_meter(spot_history, self.recent_candles(self.future_symbol, 2), now=now)
+        return directional_meter(spot_history, self.recent_candles(self.future_symbol, FUTURE_LOOKBACK_DAYS), now=now)
 
     # Setups -------------------------------------------------------------------
     # Evaluated once per completed minute from the in-memory candle cache (about 3 ms);
@@ -368,7 +368,7 @@ class Collector:
         try:
             spot = self.recent_candles(SPOT)
             spot = spot[bisect.bisect_left(spot, now - 6 * 86400, key=lambda row: row["time"]):]
-            future = self.recent_candles(self.future_symbol, 2)
+            future = self.recent_candles(self.future_symbol, FUTURE_LOOKBACK_DAYS)
             return evaluate_setups(spot, future, self.chain, direction or self.direction(None, now), now)
         except Exception:
             LOG.exception("setup evaluation failed")

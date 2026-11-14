@@ -303,6 +303,33 @@ def _completed(candles: list[dict], minutes: int, now: int) -> list[dict]:
     return [bar for bar in buckets.values() if bar["count"] >= minutes]
 
 
+VOLUME_SESSIONS = 5            # same-slot baseline: this many earlier sessions
+VOLUME_MIN_SESSIONS = 3        # fewer than this and the prior-bars fallback is used
+VOLUME_FALLBACK_BARS = 20
+# Calendar days of futures candles the volume baseline needs: 5 sessions plus weekends and holidays.
+FUTURE_LOOKBACK_DAYS = 14
+
+
+def volume_baseline(five: list[dict], bar_time: int, fallback_minimum: int = 16) -> tuple[float | None, str | None]:
+    """Average volume to judge the completed 5m bar starting at `bar_time` against, and a label for it.
+
+    Volume has a strong time-of-day shape (heavy open and close), so the bar is compared with the
+    same 5-minute slot on the previous VOLUME_SESSIONS sessions. With fewer than VOLUME_MIN_SESSIONS
+    of those saved, it falls back to the VOLUME_FALLBACK_BARS traded bars before it, counted
+    across sessions (never calendar days), needing at least `fallback_minimum` of them.
+    """
+    today = session_start(bar_time)
+    slot = bar_time - today
+    same = [bar["volume"] for bar in five
+            if bar["time"] < today and bar["time"] - session_start(bar["time"]) == slot and bar["volume"] > 0][-VOLUME_SESSIONS:]
+    if len(same) >= VOLUME_MIN_SESSIONS:
+        return sum(same) / len(same), f"same time, previous {len(same)} sessions"
+    prior = [bar["volume"] for bar in five if bar["time"] < bar_time and bar["volume"] > 0][-VOLUME_FALLBACK_BARS:]
+    if len(prior) >= fallback_minimum:
+        return sum(prior) / len(prior), f"prior {VOLUME_FALLBACK_BARS} bars"
+    return None, None
+
+
 def _ema(values: list[float], length: int) -> float:
     average = sum(values[:length]) / length
     for value in values[length:]:
@@ -538,22 +565,22 @@ def directional_meter(spot_1m: list[dict], future_1m: list[dict],
 
     factors.append(_vwap_factor(future_1m, now))
 
-    if len(future_five) >= 21 and now - future_five[-1]["time"] <= 12 * 60:
+    if future_five and now - future_five[-1]["time"] <= 12 * 60:
         latest = future_five[-1]
-        baseline = [bar["volume"] for bar in future_five[-21:-1] if bar["volume"] > 0]
+        average, basis = volume_baseline(future_five, latest["time"])
         change = (latest["close"] / latest["open"] - 1) * 100 if latest["open"] else 0
-        if len(baseline) >= 16 and latest["volume"] > 0:
-            ratio = latest["volume"] / (sum(baseline) / len(baseline))
+        if average and latest["volume"] > 0:
+            ratio = latest["volume"] / average
             direction = 1 if change > .03 else -1 if change < -.03 else 0
             conviction = 2 if ratio >= 1.5 else 1 if ratio >= .8 else 0
             score = 3 + direction * conviction
             factors.append(_factor("volume", score,
-                                   f"Futures 5m {change:+.2f}%; volume {ratio:.2f}× prior 20 bars",
+                                   f"Futures 5m {change:+.2f}%; volume {ratio:.2f}× {basis}",
                                    latest["time"] + 300))
         else:
             factors.append(_factor("volume", None, "Futures volume history is incomplete"))
     else:
-        factors.append(_factor("volume", None, "Waiting for 20 completed futures volume bars"))
+        factors.append(_factor("volume", None, "Waiting for a fresh completed futures 5m bar"))
 
     factors.append(_opening_range_factor(spot_1m, now))
     factors.append(_expansion_factor(spot_1m, five, now))

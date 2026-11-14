@@ -104,3 +104,49 @@ test('premium response covers only the latest session and carries real times', a
   assert.equal(starts.length, 2);
   assert.ok(starts[1] > starts[0]);
 });
+
+// Step 5 (H5) ------------------------------------------------------------------
+test('live mode reports missing data instead of demo fixture numbers', async () => {
+  const { optionQuote, optionChain, analysisSnapshot, fmt, short } = await import('../dist/data.js');
+  liveState();
+  const outside = optionQuote('CE', 26000, 'E1');
+  assert.equal(outside.missing, true);
+  assert.deepEqual([outside.ltp, outside.bid, outside.ask, outside.oi, outside.iv], [null, null, null, null, null]);
+  assert.deepEqual([outside.side, outside.strike, outside.expiry], ['CE', 26000, 'E1']);
+  assert.deepEqual(optionChain('E2'), []);                       // expiry whose chain has not arrived
+  assert.ok(analysisSnapshot('E2').every(item => item.value === '—'));
+  assert.equal(optionQuote('CE', 25050, 'E1').ltp, 100);          // a loaded contract is unaffected
+  assert.equal(fmt(null), '—');
+  assert.equal(fmt(undefined, 0), '—');
+  assert.equal(short(null), '—');
+  assert.equal(fmt(1234.5), '1,234.50');
+  setLiveState(null);
+  assert.ok(optionQuote('CE', 26000, 'E1').ltp > 0);             // demo mode still has its fixture
+  assert.equal(optionChain('E2').length, 19);
+});
+
+test('pages render a pinned or selected contract that has no live data as dashes', async () => {
+  const chain = liveState();
+  const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1', 'E2'], quotes: {}, futureSymbol: 'F', trends: {} };
+  const root = { innerHTML: '', addEventListener() {} }, events = new Map();
+  globalThis.localStorage = { getItem: key => key === 'terminal-layout-v1' ? JSON.stringify({ pinned: ['E1|CE|26000', 'E2|PE|25000'] }) : null, setItem() {} };
+  globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root,
+    querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+  globalThis.window = { innerWidth: 1920, addEventListener: (event, handler) => events.set(event, handler) };
+  globalThis.location = { hash: '#/watchlist', protocol: 'http:', host: '127.0.0.1:4174' };
+  globalThis.fetch = async url => String(url) === '/api/state' ? { ok: true, json: async () => feed } : { ok: false, status: 503, text: async () => '' };
+  globalThis.WebSocket = class { constructor() { this.readyState = 1; } };
+  try {
+    await import('../dist/app.js?missing-data-test');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(root.innerHTML, /Page temporarily unavailable/);
+    assert.match(root.innerHTML, /26,000 CE/);
+    assert.match(root.innerHTML, /₹—/);
+    assert.doesNotMatch(root.innerHTML, /17\.79/);               // the demo fixture's price for 26000 CE
+    for (const hash of ['#/', '#/option-chain', '#/analytics']) {
+      location.hash = hash; events.get('hashchange')();
+      assert.doesNotMatch(root.innerHTML, /Page temporarily unavailable/, hash);
+      assert.doesNotMatch(root.innerHTML, /null|undefined|NaN/, hash);
+    }
+  } finally { delete globalThis.localStorage; }
+});

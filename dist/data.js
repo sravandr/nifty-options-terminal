@@ -10,8 +10,9 @@ export let FUTURE = 25447.20;
 export let ATM = 25450;
 export let AS_OF = '25 Sep 2026 · 15:24 IST';
 export const TIMEFRAMES = ['1m','5m','15m','1h','1D'];
-export const fmt = (n,d=2) => n.toLocaleString('en-IN',{minimumFractionDigits:d,maximumFractionDigits:d});
-export const short = n => `${n<0?'−':''}${(Math.abs(n)/1000).toFixed(1)}K`;
+// A missing value prints as a dash; it must never throw or print "null".
+export const fmt = (n,d=2) => n===null||n===undefined||Number.isNaN(n)?'—':n.toLocaleString('en-IN',{minimumFractionDigits:d,maximumFractionDigits:d});
+export const short = n => n===null||n===undefined||Number.isNaN(n)?'—':`${n<0?'−':''}${(Math.abs(n)/1000).toFixed(1)}K`;
 const round=(n,d=2)=>Number(n.toFixed(d));
 const expiryWeight=e=>Math.max(0,fixtureExpiries.indexOf(e));
 
@@ -246,12 +247,16 @@ export function optionQuote(side,strike,expiry){
       if(quote){value.ltp=quote.ltp;value.bid=Number(quote.bid)||value.bid;value.ask=Number(quote.ask)||value.ask}
       return value}
   }
-  return demoOptionQuote(side,strike,expiry);
+  // Demo fixtures are for demo mode only. With a live feed, an unknown contract has no data.
+  return feed?.chain?missingQuote(side,strike,expiry):demoOptionQuote(side,strike,expiry);
+}
+function missingQuote(side,strike,expiry){
+  return {side,strike:Number(strike),expiry,symbol:'',missing:true,ltp:null,bid:null,ask:null,oi:null,oiChange:null,volume:null,iv:null,delta:null,theta:null};
 }
 export function optionChain(expiry){
   const chain=feed?.chains?.[expiry]||(feed?.chain?.expiry===expiry?feed.chain:null);
   if(chain)return chain.rows.map(r=>({strike:r.strike,ce:optionQuote('CE',r.strike,expiry),pe:optionQuote('PE',r.strike,expiry)}));
-  return demoOptionChain(expiry);
+  return feed?.chain?[]:demoOptionChain(expiry);
 }
 const frameSpan=frame=>frame==='5m'?300:frame==='15m'?900:frame==='1h'?3600:frame==='1D'?86400:60;
 const bucketOf=(time,frame)=>{if(frame==='1m')return time;const span=frameSpan(frame),anchor=frame==='1h'?555*60:0;return Math.floor((time+19800-anchor)/span)*span-19800+anchor};
@@ -326,6 +331,7 @@ export function compactGexProfile(profile,levels,rows){
 }
 export function analysisSnapshot(expiry){
   const a=feed?.chains?.[expiry]?.analytics||(feed?.chain?.expiry===expiry?feed.chain.analytics:null);
+  if(!a&&feed?.chain)return ['ATM IV','NEAR-ATM ΔOI','25Δ SKEW','OI PCR'].map((label,i)=>({label,value:'—',change:'Waiting for chain',target:i%3?'positioning':'volatility'}));
   if(!a)return demoAnalysisSnapshot(expiry);
   const signed=n=>`${n>=0?'+':'−'}${short(Math.abs(n))}`;
   return [{label:'ATM IV',value:a.atmIv?`${fmt(a.atmIv,1)}%`:'—',change:'Chain snapshot',target:'volatility'},

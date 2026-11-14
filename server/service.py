@@ -30,7 +30,8 @@ from analytics import _lite, directional_meter, intraday_context, normalize_chai
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
 from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
-from store import CANDLE_FIELDS, Store, merge_candle, session_bounds
+from market_session import CLOSE_MINUTE, OPEN_MINUTE, is_session_time, session_bounds
+from store import CANDLE_FIELDS, Store, merge_candle
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
 
 
@@ -53,11 +54,11 @@ BREADTH_RETRY = 300             # a failed refresh retries within its quarter-ho
 
 
 def breadth_slot(now: datetime) -> str | None:
-    """The clock-aligned 15-minute slot (09:15, 09:30 … 15:15 IST) containing `now`, or None outside the session."""
+    """The clock-aligned 15-minute slot (09:15, 09:30 … 15:30 IST) containing `now`, or None outside the session."""
     minutes = now.hour * 60 + now.minute
-    if now.weekday() >= 5 or not 9 * 60 + 15 <= minutes < 15 * 60 + 30:
+    if now.weekday() >= 5 or not OPEN_MINUTE <= minutes < CLOSE_MINUTE:
         return None
-    start = 9 * 60 + 15 + (minutes - (9 * 60 + 15)) // 15 * 15
+    start = OPEN_MINUTE + (minutes - OPEN_MINUTE) // 15 * 15
     return f"{now.date().isoformat()} {start // 60:02d}:{start % 60:02d}"
 
 
@@ -83,10 +84,8 @@ SIGNAL_COOLDOWN = 20 * 60          # one signal per setup and side per 20 minute
 SIGNAL_LOOKBACK_DAYS = 30
 
 
-def is_market_candle_time(timestamp: int) -> bool:
-    market_time = datetime.fromtimestamp(timestamp, IST)
-    minute_of_day = market_time.hour * 60 + market_time.minute
-    return market_time.weekday() < 5 and 9 * 60 <= minute_of_day <= 15 * 60 + 40
+# A 1-minute candle is kept only inside the session (09:15-15:40 IST, see market_session).
+is_market_candle_time = is_session_time
 
 
 class RateGate:
@@ -274,7 +273,9 @@ class Collector:
         start = int(time.time()) - days * 86400
         entry = cache.get(symbol)
         if entry is None or entry["from"] > start:
-            entry = {"from": start - 86400, "rows": self.store.candles(symbol, start - 86400)}
+            # Rows saved outside the session by earlier versions (pre-open, after-hours) are not read back.
+            entry = {"from": start - 86400, "rows": [row for row in self.store.candles(symbol, start - 86400)
+                                                     if is_session_time(row["time"])]}
             cache[symbol] = entry
         rows = entry["rows"]
         if rows and rows[0]["time"] < start - 2 * 86400:
@@ -970,7 +971,7 @@ class Collector:
         market_minutes = now.hour * 60 + now.minute
         slot = breadth_slot(now)
         if (not self.fyers or self.market != "open" or self.status_mode() != "live" or
-                not 9 * 60 + 15 <= market_minutes < 15 * 60 + 30 or slot is None or
+                not OPEN_MINUTE <= market_minutes < CLOSE_MINUTE or slot is None or
                 slot == getattr(self, "breadth_slot_done", None) or
                 time.monotonic() < getattr(self, "breadth_retry_at", 0.0) or
                 self.chain_refreshing or self.history_audit_running):

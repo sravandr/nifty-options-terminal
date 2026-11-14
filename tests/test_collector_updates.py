@@ -3,7 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -296,7 +296,11 @@ class CandleCacheTests(unittest.TestCase):
         with TempStore() as store:
             collector = Collector.__new__(Collector)
             collector.store = store
-            now = int(time.time()) // 60 * 60
+            # Candles are read back only inside the session: use noon of the latest finished weekday.
+            day = datetime.now(IST).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
+            while day.weekday() >= 5:
+                day -= timedelta(days=1)
+            now = int(day.timestamp())
             store.put_candles(SPOT, [{"time": now - 120, "open": 1, "high": 2, "low": 1, "close": 2, "volume": 0}], "history")
             self.assertEqual(len(collector.recent_candles(SPOT)), 1)
             # Stream minutes are merged once, by the store; the cache takes what was saved.

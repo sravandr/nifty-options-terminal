@@ -1,3 +1,4 @@
+import { OPEN_MINUTE, bucketOf as bucket, inSession, istMinute, sessionDay } from './session.js';
 // Pure calculations and a registry: add future overlays here without changing the canvas renderer.
 // Each overlay is a resumable forward pass ("engine"). A live tick that only changes the
 // forming candle restores the state saved before that candle and recomputes one bar,
@@ -123,12 +124,7 @@ export const bollinger = (points, length, multiplier) => runEngine(bollingerEngi
 export const supertrend = (points, length, multiplier) => runEngine(supertrendEngine(length, multiplier), points);
 export const donchian = (points, length) => runEngine(donchianEngine(length), points);
 
-export const sessionDay = time => Math.floor((time + 19800) / 86400);
-function bucket(time, frame) {
-  const span = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600 }[frame];
-  const anchor = frame === '1h' ? 555 * 60 : 0;
-  return Math.floor((time + 19800 - anchor) / span) * span - 19800 + anchor;
-}
+export { sessionDay };
 const firstAtOrAfter = (rows, time) => {
   let low = 0, high = rows.length;
   while (low < high) { const mid = (low + high) >> 1; if (rows[mid].time < time) low = mid + 1; else high = mid; }
@@ -140,12 +136,12 @@ function vwapBuckets(minutes, frame, from = 0) {
   let day = null, weighted = 0, volume = 0, invalid = false, partial = false;
   for (let index = from; index < minutes.length; index++) {
     const bar = minutes[index];
-    const localMinute = Math.floor(((bar.time + 19800) % 86400) / 60);
-    if (localMinute < 555 || localMinute >= 930) continue;
+    if (!inSession(bar.time)) continue;
+    const localMinute = istMinute(bar.time);
     const nextDay = sessionDay(bar.time);
     if (nextDay !== day) {
       day = nextDay; weighted = volume = 0; invalid = false;
-      if (localMinute > 555) partial = true;
+      if (localMinute > OPEN_MINUTE) partial = true;
     }
     if (!finite(bar.volume) || bar.volume < 0 || ![bar.high, bar.low, bar.close].every(finite)) invalid = true;
     if (!invalid && bar.volume > 0) {

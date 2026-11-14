@@ -138,8 +138,7 @@ export function drawTape(panel, data) {
   const every = Math.max(1, Math.ceil(44 / g.colW));
   for (let i = 0; i < data.columns; i++) {
     const t = data.sessionStart + i * span, x = i * g.colW;
-    const minute = Math.round((t - data.sessionStart) / 60) + 555;
-    if ((minute - 555) % 60 === 0 && i) { ctx.fillStyle = c.line; ctx.fillRect(Math.round(x), g.header, 1, g.height - g.header); ctx.fillStyle = c.text; }
+    if (Math.round((t - data.sessionStart) / 60) % 60 === 0 && i) { ctx.fillStyle = c.line; ctx.fillRect(Math.round(x), g.header, 1, g.height - g.header); ctx.fillStyle = c.text; }
     if (broad.has(i)) { ctx.font = '800 10px Segoe UI, Arial'; ctx.fillStyle = c.spike; ctx.fillText(clockText(t), x + g.colW / 2, 15); ctx.font = '600 10px Segoe UI, Arial'; ctx.fillStyle = c.text; }
     else if (i % every === 0 && ![...broad.keys()].some(j => Math.abs(j - i) * g.colW < 40)) ctx.fillText(clockText(t), x + g.colW / 2, 15);
   }

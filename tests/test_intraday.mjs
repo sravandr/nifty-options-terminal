@@ -25,18 +25,18 @@ test('order-flow measures from FYERS full-mode fields', () => {
 test('breakeven move and theta per hour use the live ATM sample', () => {
   // 22800 CE: theta −13.36/day, delta .45, bid 135.40, ask 135.95.
   const result = breakevenMove({ theta: -13.36, delta: .45, bid: 135.4, ask: 135.95 }, 15);
-  assert.ok(Math.abs(result.thetaHour - 13.36 / 6.25) < 1e-9);
-  assert.ok(Math.abs(result.points - (.55 + 13.36 * 15 / 375) / .45) < 1e-9);
+  assert.ok(Math.abs(result.thetaHour - 13.36 / (385 / 60)) < 1e-9);
+  assert.ok(Math.abs(result.points - (.55 + 13.36 * 15 / 385) / .45) < 1e-9);
   assert.equal(breakevenMove({ theta: -1, delta: 0, bid: 1, ask: 2 }), null);
 });
 
 test('rest-of-day range shrinks through the session and is zero outside it', () => {
   const at = (h, m) => Date.parse(`2026-10-21T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00+05:30`) / 1000;
-  assert.equal(sessionMinutesLeft(at(9, 15)), 375);
-  assert.equal(sessionMinutesLeft(at(15, 0)), 30);
+  assert.equal(sessionMinutesLeft(at(9, 15)), 385);
+  assert.equal(sessionMinutesLeft(at(15, 0)), 40);
   assert.equal(sessionMinutesLeft(at(16, 0)), 0);
   assert.equal(sessionMinutesLeft(Date.parse('2026-10-24T11:00:00+05:30') / 1000), 0);
-  const full = remainingDayRange(22800, 13.9, 375), late = remainingDayRange(22800, 13.9, 30);
+  const full = remainingDayRange(22800, 13.9, 385), late = remainingDayRange(22800, 13.9, 30);
   assert.ok(Math.abs(full.move - 22800 * .139 / Math.sqrt(252)) < 1e-6);
   assert.ok(late.move < full.move / 3);
   assert.equal(remainingDayRange(22800, 13.9, 0), null);

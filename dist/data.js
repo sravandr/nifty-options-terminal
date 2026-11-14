@@ -1,3 +1,4 @@
+import { bucketOf } from './session.js';
 /** @typedef {'CE'|'PE'} OptionSide */
 /** @typedef {{time:number,open:number,high:number,low:number,close:number}} Candle */
 /** @typedef {{side:OptionSide,strike:number,expiry:string,ltp:number,bid:number,ask:number,oi:number,oiChange:number,volume:number,iv:number,delta:number,theta:number}} OptionQuote */
@@ -258,8 +259,6 @@ export function optionChain(expiry){
   if(chain)return chain.rows.map(r=>({strike:r.strike,ce:optionQuote('CE',r.strike,expiry),pe:optionQuote('PE',r.strike,expiry)}));
   return feed?.chain?[]:demoOptionChain(expiry);
 }
-const frameSpan=frame=>frame==='5m'?300:frame==='15m'?900:frame==='1h'?3600:frame==='1D'?86400:60;
-const bucketOf=(time,frame)=>{if(frame==='1m')return time;const span=frameSpan(frame),anchor=frame==='1h'?555*60:0;return Math.floor((time+19800-anchor)/span)*span-19800+anchor};
 function aggregateLive(bars,frame){
   if(frame==='1m')return bars.slice();
   const output=[];let previous=null;

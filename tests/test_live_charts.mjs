@@ -36,8 +36,8 @@ test('contract quality scores cost and responsiveness; premium response is repor
 
 test('theta hurdle compares 15 minutes of theta through delta with the 15-minute 1σ move', () => {
   const hurdle=thetaHurdle({theta:-60,delta:.5,iv:12},22800);
-  assert.ok(Math.abs(hurdle.points-4.8)<1e-9);
-  assert.ok(Math.abs(hurdle.sigma-22800*.12*Math.sqrt(15/(252*375)))<1e-9);
+  assert.ok(Math.abs(hurdle.points-60*15/385/.5)<1e-9);
+  assert.ok(Math.abs(hurdle.sigma-22800*.12*Math.sqrt(15/(252*385)))<1e-9);
   assert.equal(thetaHurdle({theta:-60,delta:.5,iv:0},22800),null);
   assert.equal(thetaHurdle({theta:5,delta:.5,iv:12},22800),null);
 });
@@ -111,7 +111,7 @@ test('chart permits a bounded future margin and counts down to the bar close', (
   assert.equal(barCountdown(1000, '5m', 1010), '04:50');
   assert.equal(barCountdown(1000, '5m', 1300), '');
   const day = Math.floor(new Date('2026-09-30T09:15:00+05:30').getTime()/1000);
-  assert.equal(new Date(barCloseTime(day, '1D')*1000).toISOString(), '2026-09-30T10:00:00.000Z');
+  assert.equal(new Date(barCloseTime(day, '1D')*1000).toISOString(), '2026-09-30T10:10:00.000Z');   // 15:40 IST
 });
 
 test('a new live candle preserves space to the right of the latest bar', () => {

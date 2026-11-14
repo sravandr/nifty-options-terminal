@@ -7,6 +7,8 @@ import statistics
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from market_session import SESSION_MINUTES, session_start
+
 
 def _number(value, default=0.0):
     try:
@@ -391,10 +393,9 @@ def _sentiment(score: float) -> tuple[int, str, str]:
 
 
 def _intraday_minutes(candles: list[dict], now: int, end: int) -> tuple[int, dict]:
-    """Completed, unique minutes from today's regular NSE session only."""
-    local = datetime.fromtimestamp(now, ZoneInfo("Asia/Kolkata"))
-    start = int(local.replace(hour=9, minute=15, second=0, microsecond=0).timestamp())
-    close = start + 375 * 60
+    """Completed, unique minutes from today's NSE session only."""
+    start = session_start(now)
+    close = start + SESSION_MINUTES * 60
     bars = {int(bar["time"]): bar for bar in candles
             if start <= int(bar["time"]) < min(close, end)
             and int(bar["time"]) % 60 == 0 and int(bar["time"]) + 60 <= now}
@@ -408,7 +409,7 @@ def _vwap_factor(future_1m: list[dict], now: int) -> dict:
     end = five[-1]["time"] + 300
     start, minutes = _intraday_minutes(future_1m, now, end)
     expected = list(range(start, end, 60))
-    if end > start + 375 * 60 or len(expected) < 15 or any(t not in minutes for t in expected):
+    if end > start + SESSION_MINUTES * 60 or len(expected) < 15 or any(t not in minutes for t in expected):
         return _factor("vwap", None, "Needs uninterrupted futures minutes from 09:15 IST (at least 15 minutes)")
     if any(_number(minutes[t].get("volume"), -1) < 0 for t in expected):
         return _factor("vwap", None, "Invalid futures volume in session history")
@@ -447,7 +448,7 @@ def _opening_range_factor(spot_1m: list[dict], now: int) -> dict:
     end = five[-1]["time"] + 300
     start, minutes = _intraday_minutes(spot_1m, now, end)
     opening_end = start + 15 * 60
-    if end < opening_end + 300 or end > start + 375 * 60:
+    if end < opening_end + 300 or end > start + SESSION_MINUTES * 60:
         return _factor("opening_range", None, "Waiting for the first completed 5m close after 09:30 IST")
     if any(t not in minutes for t in range(start, opening_end, 60)):
         return _factor("opening_range", None, "Opening range needs all 09:15–09:29 IST spot minutes")

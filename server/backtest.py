@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analytics import directional_meter  # noqa: E402
+from market_session import CLOSE_MINUTE, IST_OFFSET, OPEN_MINUTE, SESSION_MINUTES, minute_of_day  # noqa: E402
 from setups import evaluate_setups, signal_outcome, summarize_signals  # noqa: E402
 from store import decode_payload  # noqa: E402
 
@@ -50,8 +51,10 @@ def connect(path: Path) -> sqlite3.Connection:
 
 
 def candles(db, symbol: str, start: int, end: int) -> list[dict]:
-    rows = db.execute("SELECT time,open,high,low,close,volume FROM candles WHERE symbol=? AND time>=? AND time<? ORDER BY time",
-                      (symbol, start, end)).fetchall()
+    # Session candles only: rows saved outside 09:15-15:40 by earlier versions are skipped.
+    rows = db.execute("SELECT time,open,high,low,close,volume FROM candles WHERE symbol=? AND time>=? AND time<? "
+                      "AND (time+?)%86400 >= ? AND (time+?)%86400 < ? ORDER BY time",
+                      (symbol, start, end, IST_OFFSET, OPEN_MINUTE * 60, IST_OFFSET, CLOSE_MINUTE * 60)).fetchall()
     return [dict(zip(FIELDS, row)) for row in rows]
 
 
@@ -59,7 +62,7 @@ def session_days(spot: list[dict], days: int, today: date) -> list[date]:
     counts: dict[date, int] = {}
     for bar in spot:
         local = datetime.fromtimestamp(bar["time"], IST)
-        if 9 * 60 + 15 <= local.hour * 60 + local.minute < 15 * 60 + 30:
+        if OPEN_MINUTE <= minute_of_day(bar["time"]) < CLOSE_MINUTE:
             counts[local.date()] = counts.get(local.date(), 0) + 1
     return [day for day in sorted(counts) if counts[day] >= 300 and day < today][-days:]
 
@@ -74,7 +77,7 @@ def future_symbols(first: date, last: date) -> list[str]:
 
 def day_bounds(day: date) -> tuple[int, int]:
     start = int(datetime(day.year, day.month, day.day, 9, 15, tzinfo=IST).timestamp())
-    return start, start + 375 * 60
+    return start, start + SESSION_MINUTES * 60
 
 
 def expiry_date(expiry: str) -> date | None:

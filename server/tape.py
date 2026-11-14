@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
+from market_session import SESSION_MINUTES
+
 SPIKE_MULTIPLE = 2.0      # bucket volume vs the contract's average of earlier buckets
 SPIKE_LOOKBACK = 20       # earlier non-empty buckets averaged
 SPIKE_MIN_HISTORY = 5     # need this many earlier buckets before flagging a spike
-SESSION_MINUTES = 375
 BROAD_STRIKES = 10         # broad spikes are counted over ATM ±10 strikes; rows shown stay ±5
 
 

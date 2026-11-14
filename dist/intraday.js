@@ -1,6 +1,7 @@
 // Intraday option analytics from FYERS socket order flow and saved chain snapshots.
 // Every value here is a market measurement or a heuristic, not a trade signal.
 import { ATM, FUTURE, SPOT, fmt, marketStatus, optionQuote } from './data.js';
+import { CLOSE_MINUTE, OPEN_MINUTE, SESSION_MINUTES, sessionOpen } from './session.js';
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 // K / L / Cr (en-IN's compact notation writes thousands as "T", which reads like trillion).
@@ -12,8 +13,8 @@ const signed = (value, digits = 1, suffix = '') => finite(value) ? `${value > 0 
 const signedCompact = value => finite(value) && value !== 0 ? `${value > 0 ? '+' : '−'}${compact.format(Math.abs(value))}` : finite(value) ? '0' : '—';
 const tone = value => !finite(value) || value === 0 ? '' : value > 0 ? 'positive' : 'negative';
 const clock = seconds => new Date(seconds * 1000).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
-const SESSION_CLOSE = 15 * 60 + 30;
-const TRADING_MINUTES = 375;
+const SESSION_CLOSE = CLOSE_MINUTE;
+const TRADING_MINUTES = SESSION_MINUTES;
 
 /** Why a quote's last price should not be read as current ('' when it looks fine). */
 export function staleQuote(quote) {
@@ -30,7 +31,7 @@ export function staleQuote(quote) {
 export function sessionMinutesLeft(now = Date.now() / 1000) {
   const local = new Date((now + 19800) * 1000), minute = local.getUTCHours() * 60 + local.getUTCMinutes() + local.getUTCSeconds() / 60;
   const day = local.getUTCDay();
-  if (day === 0 || day === 6 || minute < 555 || minute >= SESSION_CLOSE) return 0;
+  if (day === 0 || day === 6 || minute < OPEN_MINUTE || minute >= SESSION_CLOSE) return 0;
   return SESSION_CLOSE - minute;
 }
 
@@ -83,7 +84,7 @@ export function renderLiveFlow({ expiry, ce, pe }, now = Date.now() / 1000) {
   const quotes = feed.quotes || {}, ceQuote = optionQuote('CE', ce, expiry), peQuote = optionQuote('PE', pe, expiry);
   const costs = quote => {
     const result = breakevenMove(quote, 15);
-    return result ? `<small class="flow-cost" title="θ per trading hour ≈ |theta| ÷ 6.25 h (FYERS daily theta, chain snapshot). Breakeven ≈ (spread + 15 min of theta) ÷ |delta|; a rough cost hurdle, not a target.">θ ₹${fmt(result.thetaHour, 2)}/h · needs ${fmt(result.points, 1)} pts in 15m</small>` : '';
+    return result ? `<small class="flow-cost" title="θ per trading hour ≈ |theta| ÷ ${(SESSION_MINUTES / 60).toFixed(2)} h (FYERS daily theta, chain snapshot). Breakeven ≈ (spread + 15 min of theta) ÷ |delta|; a rough cost hurdle, not a target.">θ ₹${fmt(result.thetaHour, 2)}/h · needs ${fmt(result.points, 1)} pts in 15m</small>` : '';
   };
   const rows = [
     flowRow('FUT', quotes[feed.futureSymbol] || {}),
@@ -102,23 +103,23 @@ export function renderLiveFlow({ expiry, ce, pe }, now = Date.now() / 1000) {
   const kpis = `<div class="flow-kpis">` +
     `<span title="Live ATM ${fmt(atm, 0)} CE + PE. Change compares the same strike at the session's first saved snapshot.">Straddle <b>${finite(straddle) ? fmt(straddle, 1) : '—'}</b> <em class="${tone(straddleChange)}">${finite(straddleChange) ? `${signed(straddleChange, 1)} since ${since}` : ''}</em></span>` +
     `<span title="ATM IV from the latest chain snapshot vs the session's first snapshot">ATM IV <b>${finite(atmIv) && atmIv > 0 ? `${fmt(atmIv, 1)}%` : '—'}</b> <em class="${tone(intraday?.atmIvDay)}">${finite(intraday?.atmIvDay) ? `${signed(intraday.atmIvDay, 1, ' pp')}` : ''}</em></span>` +
-    `<span title="One standard deviation of NIFTY over the rest of today's session from annualized ATM IV (252 days × 375 minutes). About two days in three stay inside; not a forecast.">Rest of day 1σ <b>${range ? `${fmt(range.low, 0)}–${fmt(range.high, 0)}` : '—'}</b> <em>${range ? `±${fmt(range.move, 0)}` : feed.market === 'open' ? 'session over' : 'market closed'}</em></span>` +
+    `<span title="One standard deviation of NIFTY over the rest of today's session from annualized ATM IV (252 days × ${SESSION_MINUTES} minutes). About two days in three stay inside; not a forecast.">Rest of day 1σ <b>${range ? `${fmt(range.low, 0)}–${fmt(range.high, 0)}` : '—'}</b> <em>${range ? `±${fmt(range.move, 0)}` : feed.market === 'open' ? 'session over' : 'market closed'}</em></span>` +
     `<span title="Futures minus spot">Basis <b class="${tone(basis)}">${finite(basis) ? signed(basis, 1) : '—'}</b></span></div>`;
   const header = '<div class="flow-row flow-header"><span></span><span>LTP</span><span>vs VWAP</span><span>Buy share</span><span>Book</span><span>Range</span><span>Chg</span></div>';
   return `<section class="live-flow" aria-label="Live order flow">${head}${header}${rows}${kpis}<span class="contract-assessment-foot">Buy share = FYERS total buy ÷ (buy + sell) pending quantity. Book = bid size ÷ ask size. Order-book quantities can be withdrawn; read them as pressure, not commitment.</span></section>`;
 }
 
 /**
- * Each series over the latest session only (the IST day of the first series' last bar, from 09:15),
+ * Each series over the latest session only (the IST day of the first series' last bar, 09:15-15:40),
  * indexed to 100 at that series' own first bar of the session. A series with no bar that day has
  * no points and a null change.
  */
 export function sessionResponse(seriesByName) {
   const names = Object.keys(seriesByName || {}), last = (seriesByName[names[0]] || []).at(-1);
   if (!last) return { start: null, lines: names.map(name => ({ name, points: [], change: null })) };
-  const day = Math.floor((last.time + 19800) / 86400), start = day * 86400 - 19800 + 555 * 60;
+  const start = sessionOpen(last.time);
   const lines = names.map(name => {
-    const bars = (seriesByName[name] || []).filter(bar => bar.time >= start && bar.time < start + 86400 - 555 * 60);
+    const bars = (seriesByName[name] || []).filter(bar => bar.time >= start && bar.time < start + SESSION_MINUTES * 60);
     const base = bars[0]?.close;
     if (!(base > 0)) return { name, points: [], change: null };
     return { name, points: bars.map(bar => ({ time: bar.time, value: bar.close / base * 100 })), change: (bars.at(-1).close / base - 1) * 100 };

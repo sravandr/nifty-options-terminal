@@ -12,9 +12,9 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from analytics import _completed, _daily_sessions, _ema, _number
+from market_session import SESSION_MINUTES, minute_of_day as _minute_of_day, session_start
 
 IST = ZoneInfo("Asia/Kolkata")
-SESSION_MINUTES = 375
 BUYER_START, BUYER_END = 9 * 60 + 20, 14 * 60 + 45   # avoid the first 5 minutes and the last 45
 EXPIRY_DAY_END = 13 * 60 + 30                        # expiry-day afternoons: theta and gamma swamp entries
 ORB_END = 11 * 60 + 30
@@ -27,16 +27,6 @@ SETUPS = (
     ("gamma_breakdown", "Negative-gamma breakdown"),
 )
 NAMES = dict(SETUPS)
-
-
-def session_start(now: int) -> int:
-    local = datetime.fromtimestamp(now, IST)
-    return int(local.replace(hour=9, minute=15, second=0, microsecond=0).timestamp())
-
-
-def _minute_of_day(timestamp: int) -> int:
-    local = datetime.fromtimestamp(timestamp, IST)
-    return local.hour * 60 + local.minute
 
 
 def _clock(timestamp: int) -> str:

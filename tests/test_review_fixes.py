@@ -281,5 +281,70 @@ class CandleMergeTests(unittest.TestCase):
             self.assertEqual(store.candles("F"), [saved])     # the overlay itself saves nothing
 
 
+class SessionCalendarTests(unittest.TestCase):
+    """Step 7 (M11): the session is 09:15-15:40 IST on weekdays, defined once."""
+
+    @staticmethod
+    def at(hour, minute, day=13):
+        return int(datetime(2026, 11, day, hour, minute, tzinfo=IST).timestamp())
+
+    def test_session_minutes_and_bounds(self):
+        import market_session as session
+        self.assertEqual((session.OPEN_MINUTE, session.CLOSE_MINUTE, session.SESSION_MINUTES), (555, 940, 385))
+        self.assertFalse(session.is_session_time(self.at(9, 14)))
+        self.assertTrue(session.is_session_time(self.at(9, 15)))
+        self.assertTrue(session.is_session_time(self.at(15, 39)))
+        self.assertFalse(session.is_session_time(self.at(15, 40)))
+        self.assertFalse(session.is_session_time(self.at(10, 0, day=14)))        # Saturday
+        self.assertEqual(session.session_bounds(self.at(12, 0)), (self.at(9, 15), self.at(15, 40)))
+        self.assertEqual(session.minute_of_day(self.at(15, 39) + 59), 939)
+        # Every module reads the same definition.
+        import analytics, backtest, setups, store, tape
+        self.assertIs(store.session_bounds, session.session_bounds)
+        self.assertIs(service.is_market_candle_time, session.is_session_time)
+        self.assertEqual({setups.SESSION_MINUTES, tape.SESSION_MINUTES, analytics.SESSION_MINUTES}, {385})
+        self.assertEqual(backtest.day_bounds(datetime(2026, 11, 13).date()), (self.at(9, 15), self.at(15, 40)))
+
+    def test_pre_open_ticks_make_no_candle_and_closing_session_ticks_do(self):
+        collector = Collector.__new__(Collector)
+        collector.quotes, collector.changed_quotes, collector.pending_candles = {}, {}, {}
+        collector.last_tick, collector.socket_online, collector.socket = 0, True, object()
+        with FakeClock(self.at(15, 36)):
+            collector.tick({"symbol": "S", "ltp": 25000.0, "exch_feed_time": self.at(9, 5)})
+            self.assertEqual(collector.pending_candles, {})
+            self.assertEqual(collector.quotes["S"]["ltp"], 25000.0)             # the quote itself is still shown
+            collector.tick({"symbol": "S", "ltp": 25010.0, "exch_feed_time": self.at(15, 35)})
+            self.assertEqual(list(collector.pending_candles), [("S", self.at(15, 35))])
+            collector.tick({"symbol": "S", "ltp": 25020.0, "exch_feed_time": self.at(15, 40)})
+            self.assertEqual(list(collector.pending_candles), [("S", self.at(15, 35))])
+
+    def test_saved_off_session_candles_are_not_read_back(self):
+        with TempStore() as store:
+            collector = Collector.__new__(Collector)
+            collector.store = store
+            day = datetime.now(IST).replace(hour=12, minute=0, second=0, microsecond=0)
+            while day.weekday() >= 5 or day.timestamp() > time.time() - 86400:
+                day = day.replace(day=day.day) - __import__("datetime").timedelta(days=1)
+            at = lambda hour, minute: int(day.replace(hour=hour, minute=minute).timestamp())
+            bar = lambda moment: {"time": moment, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 0}
+            store.put_candles("S", [bar(at(9, 5)), bar(at(9, 15)), bar(at(15, 39)), bar(at(15, 40)), bar(at(17, 45))], "history")
+            self.assertEqual([row["time"] for row in collector.recent_candles("S")], [at(9, 15), at(15, 39)])
+
+    def test_breadth_runs_through_the_closing_session(self):
+        self.assertEqual(service.breadth_slot(datetime(2026, 11, 13, 15, 35, tzinfo=IST)), "2026-11-13 15:30")
+        self.assertIsNone(service.breadth_slot(datetime(2026, 11, 13, 15, 40, tzinfo=IST)))
+        self.assertIsNone(service.breadth_slot(datetime(2026, 11, 13, 9, 14, tzinfo=IST)))
+
+    def test_tape_covers_the_whole_session(self):
+        from tape import build_tape
+        start = self.at(9, 15)
+        bar = lambda moment, volume: {"time": moment, "open": 10, "high": 11, "low": 9, "close": 10, "volume": volume}
+        chain = {"expiry": "17 NOV 2026", "atm": 25000, "observedAt": self.at(15, 39), "rows": [
+            {"strike": 25000, "ce": {"symbol": "C", "ltp": 10}, "pe": {"symbol": "P", "ltp": 10}}]}
+        tape = build_tape(chain, {"C": [bar(start, 5), bar(self.at(15, 37), 7)], "P": []}, [], start, self.at(16, 0), 5)
+        self.assertEqual(tape["columns"], 77)                                    # 385 minutes / 5
+        self.assertEqual(tape["rows"][0]["ce"]["cells"][76][4], 7)               # the 15:35 bucket
+
+
 if __name__ == "__main__":
     unittest.main()

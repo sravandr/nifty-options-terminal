@@ -150,3 +150,37 @@ test('pages render a pinned or selected contract that has no live data as dashes
     }
   } finally { delete globalThis.localStorage; }
 });
+
+// Step 7 (M11, L15) -------------------------------------------------------------
+test('the session is 09:15-15:40 IST in one browser module', async () => {
+  const session = await import('../dist/session.js');
+  const at = (hh, mm) => Date.parse(`2026-11-13T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00+05:30`) / 1000;
+  assert.deepEqual([session.OPEN_MINUTE, session.CLOSE_MINUTE, session.SESSION_MINUTES], [555, 940, 385]);
+  assert.deepEqual([at(9, 14), at(9, 15), at(15, 39), at(15, 40)].map(session.inSession), [false, true, true, false]);
+  assert.equal(session.istMinute(at(15, 39)), 939);
+  assert.equal(session.bucketOf(at(15, 37), '5m'), at(15, 35));
+  assert.equal(session.bucketOf(at(15, 37), '15m'), at(15, 30));
+  assert.equal(session.bucketOf(at(15, 37), '1h'), at(15, 15));
+  assert.equal(session.bucketOf(at(15, 37), '1D'), at(0, 0));
+  // The day's last hourly bar (15:15) and the daily bar both close at 15:40.
+  assert.equal(session.barCloseTime(at(15, 15), '1h'), at(15, 40));
+  assert.equal(session.barCloseTime(at(14, 15), '1h'), at(15, 15));
+  assert.equal(session.barCloseTime(at(0, 0), '1D'), at(15, 40));
+  assert.equal(session.barCloseTime(at(15, 35), '5m'), at(15, 40));
+  const charts = await import('../dist/charts.js');
+  assert.equal(charts.barCountdown(at(15, 15), '1h', at(15, 20)), '20:00');
+  const { sessionMinutesLeft, remainingDayRange } = await import('../dist/intraday.js');
+  assert.equal(sessionMinutesLeft(at(15, 35)), 5);
+  assert.equal(sessionMinutesLeft(at(15, 40)), 0);
+  assert.equal(sessionMinutesLeft(at(9, 14)), 0);
+  assert.equal(remainingDayRange(25000, 12, 385).move.toFixed(4), (25000 * .12 * Math.sqrt(1 / 252)).toFixed(4));
+});
+
+test('session VWAP uses 09:15-15:40 and ignores pre-open bars', async () => {
+  const { sessionVwap } = await import('../dist/indicators.js');
+  const at = (hh, mm) => Date.parse(`2026-11-13T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00+05:30`) / 1000;
+  const bar = (time, price, volume) => ({ time, open: price, high: price, low: price, close: price, volume });
+  const minutes = [bar(at(9, 10), 500, 1000), bar(at(9, 15), 100, 10), bar(at(15, 35), 200, 30)];
+  const { values } = sessionVwap(minutes, minutes, '1m');
+  assert.deepEqual(values, [null, 100, 175]);
+});

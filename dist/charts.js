@@ -1,5 +1,7 @@
 import { SPOT, candles, candleChangeIndex, fmt, gexSnapshot, marketStatus } from './data.js';
 import { createIndicatorRunner, sessionDay } from './indicators.js';
+import { CLOSE_MINUTE, OPEN_MINUTE, barCloseTime, frameSeconds, istMinute } from './session.js';
+export { barCloseTime };
 import { chartIndicatorSettings } from './indicator-settings.js';
 import { spotProfileSnapshot } from './oi-profile.js';
 
@@ -59,23 +61,11 @@ function priceDomain(inst,view){
   return {s,e,visible,levels,lo:manual?manual.center-manual.range/2:center-half,hi:manual?manual.center+manual.range/2:center+half};
 }
 
-export function barCloseTime(time,frame){
-  if(frame==='1D'){
-    const day=new Date((time+19800)*1000);
-    return Date.UTC(day.getUTCFullYear(),day.getUTCMonth(),day.getUTCDate(),10,0)/1000;
-  }
-  return time+({'1m':60,'5m':300,'15m':900,'1h':3600}[frame]||300);
-}
 export function barCountdown(time,frame,now=Math.floor(Date.now()/1000)){
   const close=barCloseTime(time,frame),seconds=close-now;
   if(now<time||seconds<=0||seconds>86400)return '';
   const hh=Math.floor(seconds/3600),mm=Math.floor(seconds%3600/60),ss=seconds%60;
   return hh?`${hh}:${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')}`:`${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')}`;
-}
-
-function marketMinute(time){
-  const date=new Date((time+19800)*1000);
-  return date.getUTCHours()*60+date.getUTCMinutes();
 }
 
 /** Volume histogram in the bottom 18% of the plot, scaled to the largest visible bar. */
@@ -228,8 +218,8 @@ function draw(inst){
   const showFiveMinuteGuides=frame==='1m',showHourlyGuides=frame==='1m'||frame==='5m'||frame==='15m';
   if(showFiveMinuteGuides||showHourlyGuides){
     visible.forEach((point,j)=>{
-      const minute=marketMinute(point.time);if(minute<555||minute>930)return;
-      const fromOpen=minute-555,isFive=showFiveMinuteGuides&&fromOpen%5===0,isHour=showHourlyGuides&&fromOpen%60===0;
+      const minute=istMinute(point.time);if(minute<OPEN_MINUTE||minute>CLOSE_MINUTE)return;
+      const fromOpen=minute-OPEN_MINUTE,isFive=showFiveMinuteGuides&&fromOpen%5===0,isHour=showHourlyGuides&&fromOpen%60===0;
       if(!isFive&&!isHour)return;
       const x=xOf(s+j);ctx.save();ctx.strokeStyle=isHour?c.guideHour:c.guide5;ctx.globalAlpha=isHour ? 0.46 : 0.28;ctx.lineWidth=isHour?1.35:1;
       ctx.beginPath();ctx.moveTo(Math.round(x)+.5,plot.y);ctx.lineTo(Math.round(x)+.5,plot.y+plot.h);ctx.stroke();ctx.restore();
@@ -291,7 +281,6 @@ function scheduleDraw(targets=instances){
   frameRequested=true;
   requestAnimationFrame(()=>{frameRequested=false;const due=[...pendingDraw];pendingDraw.clear();due.forEach(inst=>instances.includes(inst)&&draw(inst))});
 }
-const frameSeconds=frame=>({'1m':60,'5m':300,'15m':900,'1h':3600,'1D':86400}[frame]||300);
 export function synchronizedChartView(source,sourceView,sourceFrame,target,targetView,targetFrame){
   if(!source.length||!target.length)return null;
   const first=source[clamp(sourceView.start,0,source.length-1)].time;

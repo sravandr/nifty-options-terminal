@@ -1,8 +1,8 @@
+import { SESSION_MINUTES, sessionDay } from './session.js';
 const component=(key,label,weight,score,value,detail)=>({key,label,weight,score,value,detail});
 const band=score=>score<1.75?'Very poor':score<2.50?'Poor':score<3.50?'Fair':score<4.25?'Good':'Excellent';
 const finitePositive=value=>Number.isFinite(Number(value))&&Number(value)>0;
-const sessionDay=time=>new Date((time+19800)*1000).toISOString().slice(0,10);
-const TRADING_MINUTES=375,HORIZON=15;
+const TRADING_MINUTES=SESSION_MINUTES,HORIZON=15;
 // Premium response needs 16 one-minute closes; a short tail keeps per-tick work constant
 // instead of scanning the full multi-week 1m history.
 const TAIL=40;

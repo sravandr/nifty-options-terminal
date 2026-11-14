@@ -57,7 +57,7 @@ class TapeTests(unittest.TestCase):
         self.assertEqual(atm["ce"]["cells"][0][7], 5)
         self.assertIsNone(atm["pe"]["cells"][0])
         closed = build_tape(chain, {}, [], START, START + 86400)
-        self.assertEqual(closed["columns"], 75)
+        self.assertEqual(closed["columns"], 77)   # 385 session minutes / 5
 
     def test_broad_counts_cover_atm_plus_minus_ten_but_rows_stay_five(self):
         rows = [{"strike": 22000 + i * 50, "ce": {"symbol": f"C{i}", "ltp": 10, "ltpChange": 0},

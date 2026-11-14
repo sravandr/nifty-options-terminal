@@ -20,6 +20,10 @@ Run only one collector on a port. If the page already responds at `http://127.0.
 
 Without credentials, the local service serves the clearly marked demo interface. The original static preview (`python -m http.server 4174 --directory dist`) also remains a demo-only option.
 
+## Session hours
+
+The session is **09:15–15:40 IST** on weekdays (the day ends with the closing session), 385 minutes. It is defined once, in `server/market_session.py` for the collector and `dist/session.js` for the browser; candles, chart buckets, bar countdowns, VWAP, the tape, breadth and every per-minute scaling (theta per trading minute, 1σ ranges) read it from there. Ticks and history outside the session create no candles, and candles saved outside it by earlier versions are ignored when read. Where a later section says 09:15–15:30 or 375 minutes, this definition applies.
+
 ## Daily collection
 
 Run `powershell -ExecutionPolicy Bypass -File scripts/install-autostart.ps1` once to register a 09:00 IST weekday task for this checkout. The task starts while this Windows user is signed in, even if the browser is closed. It waits for daily FYERS authentication before collecting. Run `scripts/remove-autostart.ps1` to remove it. If the checkout is moved, reinstall the task from the new location. Weekday scheduling includes exchange holidays; the collector checks FYERS market status and does not repeatedly fetch the chain after a closed-market snapshot.

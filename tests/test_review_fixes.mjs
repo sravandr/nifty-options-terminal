@@ -229,3 +229,69 @@ test('OI shading and change bars scale to the largest value on screen, not a dem
   assert.ok(widths.filter(width => width === 100).length <= 2, `widths ${widths}`);   // only the largest change fills the bar
   assert.ok(widths.includes(0));
 });
+
+// Step 10 (M9) -----------------------------------------------------------------
+test('price axis ticks are round values, so a label without decimals sits exactly on its line', async () => {
+  const { priceTicks } = await import('../dist/charts.js');
+  const { fmt } = await import('../dist/data.js');
+  const check = (lo, hi, kind, digits) => {
+    const axis = priceTicks(lo, hi, kind);
+    assert.equal(axis.digits, digits);
+    assert.ok(axis.ticks.length >= 2 && axis.ticks.length <= 8, `${kind}: ${axis.ticks}`);
+    const steps = axis.ticks.slice(1).map((value, i) => +(value - axis.ticks[i]).toFixed(6));
+    assert.equal(new Set(steps).size, 1, `${kind}: uneven ${axis.ticks}`);
+    for (const value of axis.ticks) {
+      assert.ok(value >= lo && value <= hi);
+      assert.equal(Number(fmt(value, digits).replace(/,/g, '')), value, `${kind}: label ${fmt(value, digits)} is not ${value}`);
+    }
+    return axis.ticks;
+  };
+  // The 12-point spot view from the review: labels used to be 25,428 for 25,428.25.
+  assert.deepEqual(check(25419.1, 25431.3, 'spot', 0), [25420, 25422, 25424, 25426, 25428, 25430]);
+  check(25419.1, 25421.4, 'future', 0);          // a very tight view still uses whole points
+  check(24800, 25650, 'spot', 0);
+  check(100.2, 103.7, 'option', 1);
+  check(12.81, 12.93, 'vix', 2);
+  assert.deepEqual(priceTicks(5, 5, 'spot').ticks, []);
+});
+
+test('the GEX levels panel shows a fixed window of 10 strikes centred on spot', async () => {
+  const { gexWindow } = await import('../dist/data.js');
+  const profile = Array.from({ length: 41 }, (_, i) => ({ strike: 24000 + i * 50, call: 10 + i, put: -5, net: 5 + i }));
+  const strikes = spot => gexWindow(profile, null, spot).map(point => point.strike);
+  assert.deepEqual(strikes(25040), [24800, 24850, 24900, 24950, 25000, 25050, 25100, 25150, 25200, 25250]);
+  assert.deepEqual(strikes(25001), [24800, 24850, 24900, 24950, 25000, 25050, 25100, 25150, 25200, 25250].map(s => s - 50 + 50));
+  assert.equal(strikes(24010).length, 10);                         // near the edge of the chain: still 10
+  assert.deepEqual(strikes(24010).slice(0, 2), [24000, 24050]);
+  // Strikes without usable IV are not plotted and do not take a slot.
+  const rows = profile.map(point => ({ strike: point.strike, ce: { iv: point.strike === 25000 ? 0 : 12 }, pe: { iv: point.strike === 25000 ? 0 : 12 } }));
+  const filtered = gexWindow(profile, rows, 25040).map(point => point.strike);
+  assert.equal(filtered.length, 10);
+  assert.ok(!filtered.includes(25000));
+  assert.deepEqual(gexWindow([], null, 25040), []);
+});
+
+test('Terminal GEX panel plots 10 bars even when the walls are far from spot', async () => {
+  const strikes = Array.from({ length: 41 }, (_, i) => 24000 + i * 50);
+  const leg = (side, strike) => ({ side, strike, expiry: 'E1', symbol: `S${strike}${side}`, ltp: 100, bid: 99, ask: 101, oi: 1e6, oiChange: 1e5, volume: 10, iv: 12, delta: side === 'CE' ? .5 : -.5, theta: -9 });
+  const gex = { profile: strikes.map((strike, i) => ({ strike, call: 10 + i, put: -5, net: 5 + i })), curve: [], method: 'test',
+    levels: [{ label: 'CALL WALL', value: 26000, tone: 'call' }, { label: 'SPOT', value: 25040, tone: 'spot' }, { label: 'PUT WALL', value: 24000, tone: 'put' }] };
+  const chain = { expiry: 'E1', observedAt: minute, spot: 25040, atm: 25050, rows: strikes.map(strike => ({ strike, ce: leg('CE', strike), pe: leg('PE', strike) })),
+    gex, analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' } };
+  const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1'], quotes: {}, futureSymbol: 'F', trends: {} };
+  setLiveState(feed);
+  const root = { innerHTML: '', addEventListener() {} };
+  globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root,
+    querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+  globalThis.window = { innerWidth: 1920, addEventListener() {} };
+  globalThis.location = { hash: '#/', protocol: 'http:', host: '127.0.0.1:4174' };
+  globalThis.fetch = async url => String(url) === '/api/state' ? { ok: true, json: async () => feed } : { ok: false, status: 503, text: async () => '' };
+  globalThis.WebSocket = class { constructor() { this.readyState = 1; } };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  await import('../dist/app.js?gex-window-test');
+  await new Promise(resolve => setImmediate(resolve));
+  const panel = root.innerHTML.match(/class="mini-gex-profile">(.*?)<\/svg>/s)?.[1] || '';
+  assert.equal((panel.match(/<rect /g) || []).length, 10);
+  assert.match(root.innerHTML, /10 of 41 strikes plotted/);
+  assert.match(root.innerHTML, /CALL WALL<\/span><b>26,000<\/b>/);   // the wall value is still listed
+});

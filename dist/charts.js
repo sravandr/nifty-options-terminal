@@ -28,6 +28,24 @@ const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
 const timeLabel=(t,frame='5m')=>new Date(t*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:frame==='1h'||frame==='1D'?'2-digit':undefined,month:frame==='1h'||frame==='1D'?'short':undefined,hour:frame==='1D'?undefined:'2-digit',minute:frame==='1D'?undefined:'2-digit',hour12:false});
 const axisLabel=(t,frame)=>frame==='1h'?new Date(t*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'2-digit',hour:'2-digit',hour12:false}).replace(',',''):timeLabel(t,frame);
 
+/**
+ * Round price-axis values inside [lo, hi]: steps of 1, 2 or 5 × 10ⁿ, never finer than the label's
+ * decimals (whole points for spot and futures, 0.1 for options, 0.01 for VIX). A label therefore
+ * states exactly the price its grid line is drawn at.
+ */
+export function priceTicks(lo,hi,kind,most=8){
+  const digits=kind==='vix'?2:kind==='option'?1:0,finest=10**-digits,range=hi-lo;
+  if(!(range>0)||!Number.isFinite(range))return {ticks:[],digits};
+  // The finest round step that fits at most `most` labels.
+  let step=finest;
+  search:for(let power=Math.floor(Math.log10(range))-2;;power++)for(const multiple of [1,2,5]){
+    step=multiple*10**power;
+    if(step>=finest-1e-12&&Math.floor(hi/step+1e-9)-Math.ceil(lo/step-1e-9)+1<=most)break search;
+  }
+  const ticks=[];
+  for(let n=Math.ceil(lo/step-1e-9);n*step<=hi+1e-9;n++)ticks.push(Number((n*step).toFixed(digits)));
+  return {ticks:ticks.filter(value=>value>=lo&&value<=hi),digits};
+}
 export function normalizeChartView(view,length,rightPadding=0){
   const max=Math.max(0,length-1),limit=max+rightPadding,span=clamp((view?.end??max)-(view?.start??0),0,limit);
   const start=clamp(Math.round(view?.start??0),0,Math.min(max,limit-span));
@@ -202,10 +220,11 @@ function draw(inst){
   const yOf=v=>plot.y+(hi-v)/(hi-lo)*plot.h,xOf=i=>plot.x+(i-s+.5)*plot.w/n,step=plot.w/n;
   const showChartGrid=gridEnabled;
   ctx.strokeStyle=c.grid;ctx.lineWidth=1;ctx.font='11px Segoe UI, Arial';ctx.fillStyle=c.text;
-  for(let i=0;i<5;i++){
-    const y=plot.y+i*plot.h/4;
+  const axis=priceTicks(lo,hi,kind);
+  for(const value of axis.ticks){
+    const y=Math.round(yOf(value));
     if(showChartGrid){ctx.beginPath();ctx.moveTo(plot.x,y+.5);ctx.lineTo(plot.x+plot.w,y+.5);ctx.stroke()}
-    ctx.fillText(fmt(hi-(hi-lo)*i/4,kind==='vix'?2:kind==='option'?1:0),plot.x+plot.w+8,y+4);
+    ctx.fillText(fmt(value,axis.digits),plot.x+plot.w+8,y+4);
   }
   for(let i=s;i<=e;i+=Math.max(1,Math.ceil(n/(frame==='1h'?4:6)))){
     const x=xOf(i);

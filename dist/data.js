@@ -325,6 +325,12 @@ export function trimGexProfile(profile,levels=[],threshold=.02){
   }
   return points.slice(Math.max(0,first-1),Math.min(points.length,last+2));
 }
+/** The `count` plotted strikes nearest spot, in strike order: a fixed-size window for the GEX levels panel. */
+export function gexWindow(profile,rows,spot,count=10){
+  const visible=displayGexProfile(profile,rows);
+  if(!Number.isFinite(spot))return visible.slice(0,count);
+  return [...visible].sort((a,b)=>Math.abs(a.strike-spot)-Math.abs(b.strike-spot)||a.strike-b.strike).slice(0,count).sort((a,b)=>a.strike-b.strike);
+}
 export function compactGexProfile(profile,levels,rows){
   const visible=displayGexProfile(profile,rows);
   const values=(levels||[]).map(level=>Number(level.value)).filter(Number.isFinite);

@@ -1,4 +1,4 @@
-import { EXPIRIES, TIMEFRAMES, SPOT, FUTURE, ATM, AS_OF, fmt, short, scaleShare, optionQuote, optionChain, candles, gexSnapshot, displayGexProfile, compactGexProfile, analysisSnapshot, dataMode, marketStatus, trimGexProfile, chainTrend, setLiveState, updateLiveChain, updateLiveQuotes, setLiveHistory, mergeLiveHistory, loadedSeries, lastLiveCandleTime, hasLiveCandles, liveHistoryComplete } from './data.js';
+import { EXPIRIES, TIMEFRAMES, SPOT, FUTURE, ATM, AS_OF, fmt, short, scaleShare, optionQuote, optionChain, candles, gexSnapshot, displayGexProfile, gexWindow, analysisSnapshot, dataMode, marketStatus, trimGexProfile, chainTrend, setLiveState, updateLiveChain, updateLiveQuotes, setLiveHistory, mergeLiveHistory, loadedSeries, lastLiveCandleTime, hasLiveCandles, liveHistoryComplete } from './data.js';
 import { renderBreadthWidget } from './breadth.js';
 import { gammaCurveChart, gexSessionChart } from './gex-charts.js';
 import { buildUp, buildUpTag } from './build-up.js';
@@ -236,7 +236,8 @@ function miniGex(){
   const {levels:rawLevels,profile,method}=gexSnapshot(state.expiry),levels=orderedGexLevels(rawLevels);
   if(!profile?.length)return `<section class="panel gex-panel"><div class="panel-header"><div><span class="eyebrow">${state.expiry}</span><h2>GEX levels</h2></div><a href="#/gex" class="icon-link" aria-label="Open GEX page">${arrow}</a></div><p class="gex-structure-summary">${method||'Waiting for a complete chain snapshot with Greeks.'}</p></section>`;
   const metricHistory=trackGexSnapshot(state.expiry);
-  const visible=compactGexProfile(profile,levels,marketStatus()?.chains?.[state.expiry]?.rows);
+  // A fixed window of 10 strikes centred on spot: never a few stretched bars, never the whole chain.
+  const visible=gexWindow(profile,marketStatus()?.chains?.[state.expiry]?.rows,levels.find(l=>l.tone==='spot')?.value??SPOT);
   const chart=visible.length?bars(visible.map(p=>({label:fmt(p.strike,0),strike:p.strike,value:p.net})),680,80,levels,true):'<span class="gex-empty">No strikes with usable IV and gamma exposure.</span>';
   return `<section class="panel gex-panel"><div class="panel-header"><div class="gex-header-title"><span class="eyebrow">${marketStatus()?.chains?.[state.expiry]?'ESTIMATED':'DEMO'} · ${state.expiry}</span><h2>GEX levels</h2></div><div class="gex-header-actions">${miniGexMetrics(profile,metricHistory)}<a href="#/gex" class="icon-link" aria-label="Open GEX page">${arrow}</a></div></div><div class="gex-levels">${levels.map(l=>`<div class="gex-level ${l.tone}"><span>${l.label}</span><b>${fmt(l.value,l.tone==='spot'?2:0)}</b></div>`).join('')}</div><div class="mini-gex-profile">${chart}</div><p class="gex-structure-summary">${gexStructureSummary(levels)}</p><p class="panel-foot">${marketStatus()?.chains?.[state.expiry]?`Chain ${AS_OF} · ${visible.length} of ${profile.length} strikes plotted`:'Illustrative exposure'}</p></section>`;
 }

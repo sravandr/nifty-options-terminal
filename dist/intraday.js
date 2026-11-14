@@ -108,6 +108,24 @@ export function renderLiveFlow({ expiry, ce, pe }, now = Date.now() / 1000) {
   return `<section class="live-flow" aria-label="Live order flow">${head}${header}${rows}${kpis}<span class="contract-assessment-foot">Buy share = FYERS total buy ÷ (buy + sell) pending quantity. Book = bid size ÷ ask size. Order-book quantities can be withdrawn; read them as pressure, not commitment.</span></section>`;
 }
 
+/**
+ * Each series over the latest session only (the IST day of the first series' last bar, from 09:15),
+ * indexed to 100 at that series' own first bar of the session. A series with no bar that day has
+ * no points and a null change.
+ */
+export function sessionResponse(seriesByName) {
+  const names = Object.keys(seriesByName || {}), last = (seriesByName[names[0]] || []).at(-1);
+  if (!last) return { start: null, lines: names.map(name => ({ name, points: [], change: null })) };
+  const day = Math.floor((last.time + 19800) / 86400), start = day * 86400 - 19800 + 555 * 60;
+  const lines = names.map(name => {
+    const bars = (seriesByName[name] || []).filter(bar => bar.time >= start && bar.time < start + 86400 - 555 * 60);
+    const base = bars[0]?.close;
+    if (!(base > 0)) return { name, points: [], change: null };
+    return { name, points: bars.map(bar => ({ time: bar.time, value: bar.close / base * 100 })), change: (bars.at(-1).close / base - 1) * 100 };
+  });
+  return { start, lines };
+}
+
 /** First and last values of an OI-wall strike through the session's summary points. */
 export function wallShift(points, key) {
   const values = (points || []).filter(point => finite(point?.[key]));

@@ -79,3 +79,28 @@ test('after the feed reconnects, every loaded series refetches its recent candle
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(requested.map(query => `${query.get('side')}|${query.get('strike')}|${query.get('since')}`), [`PE|25000|${old - 600}`]);
 });
+
+// Step 4 (H4) ------------------------------------------------------------------
+test('premium response covers only the latest session and carries real times', async () => {
+  const { sessionResponse } = await import('../dist/intraday.js');
+  const { multiLineByTime } = await import('../dist/charts.js');
+  const day1 = Date.parse('2026-11-12T09:15:00+05:30') / 1000, day2 = Date.parse('2026-11-13T09:15:00+05:30') / 1000;
+  const series = (first, values) => values.map((close, i) => ({ time: first + i * 300, open: close, high: close, low: close, close }));
+  const spot = [...series(day1, [24000, 24100]), ...series(day2, [25000, 25100, 25250])];
+  const ce = [...series(day1, [10, 12]), ...series(day2 + 300, [200, 220])];      // first trade today at 09:20
+  const pe = series(day1, [300, 280]);                                           // no trade today
+  const result = sessionResponse({ NIFTY: spot, CE: ce, PE: pe });
+  assert.equal(result.start, day2);
+  const [nifty, call, put] = result.lines;
+  assert.equal(nifty.change.toFixed(4), '1.0000');          // 25250 / 25000, not 25250 / 24000
+  assert.equal(call.change.toFixed(4), '10.0000');          // 220 / 200, not 220 / 10
+  assert.equal(put.change, null);
+  assert.deepEqual(nifty.points.map(point => point.time), [day2, day2 + 300, day2 + 600]);
+  assert.equal(nifty.points[0].value, 100);
+  assert.deepEqual(call.points.map(point => point.time), [day2 + 300, day2 + 600]);
+  // Lines are placed by time: the CE line starts one bar to the right of the NIFTY line.
+  const svg = multiLineByTime(result.lines.map(line => ({ name: line.name, color: '#000', points: line.points })), 600, 200);
+  const starts = [...svg.matchAll(/points="([\d.]+),/g)].map(match => Number(match[1]));
+  assert.equal(starts.length, 2);
+  assert.ok(starts[1] > starts[0]);
+});

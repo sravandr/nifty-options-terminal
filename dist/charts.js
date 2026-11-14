@@ -422,6 +422,16 @@ countdownTimer.unref?.();
 function linePoints(values,w,h,pad=16){const min=Math.min(...values),max=Math.max(...values),range=max-min||1;return values.map((v,i)=>`${pad+i*(w-2*pad)/Math.max(1,values.length-1)},${pad+(max-v)/range*(h-2*pad)}`).join(' ')}
 export function sparkline(values,color='#56b8d2',w=220,h=58){return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Trend chart"><path d="M 0 ${h-1} H ${w}" stroke="var(--line)" stroke-width="1"/><polyline points="${linePoints(values,w,h,4)}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>`}
 export function multiLine(series,w=600,h=225){const pad=28;const all=series.flatMap(s=>s.values),min=Math.min(...all),max=Math.max(...all),range=max-min||1;const grid=[0,.25,.5,.75,1].map(k=>`<line x1="${pad}" x2="${w-pad}" y1="${pad+k*(h-2*pad)}" y2="${pad+k*(h-2*pad)}" stroke="var(--line)"/>`).join('');const lines=series.map(s=>{const pts=s.values.map((v,i)=>`${pad+i*(w-2*pad)/Math.max(1,s.values.length-1)},${pad+(max-v)/range*(h-2*pad)}`).join(' ');return `<polyline points="${pts}" fill="none" stroke="${s.color}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>`}).join('');return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${series.map(s=>s.name).join(', ')} comparison chart">${grid}${lines}</svg>`}
+/** Lines of {time,value} points on one shared time axis, so series of different lengths stay aligned. */
+export function multiLineByTime(series,w=600,h=225){
+  const pad=28,all=series.flatMap(s=>s.points);
+  if(!all.length)return '';
+  const min=Math.min(...all.map(p=>p.value)),max=Math.max(...all.map(p=>p.value)),range=max-min||1;
+  const t0=Math.min(...all.map(p=>p.time)),t1=Math.max(...all.map(p=>p.time)),span=t1-t0||1;
+  const grid=[0,.25,.5,.75,1].map(k=>`<line x1="${pad}" x2="${w-pad}" y1="${pad+k*(h-2*pad)}" y2="${pad+k*(h-2*pad)}" stroke="var(--line)"/>`).join('');
+  const lines=series.filter(s=>s.points.length).map(s=>`<polyline points="${s.points.map(p=>`${(pad+(p.time-t0)/span*(w-2*pad)).toFixed(2)},${(pad+(max-p.value)/range*(h-2*pad)).toFixed(2)}`).join(' ')}" fill="none" stroke="${s.color}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>`).join('');
+  return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${series.map(s=>s.name).join(', ')} comparison chart">${grid}${lines}</svg>`;
+}
 export function bars(values,w=680,h=240,markers=[],compact=false){
   const pad=compact?6:32,max=Math.max(...values.map(v=>Math.abs(v.value)),1),step=(w-2*pad)/values.length;
   const barsMarkup=values.map((v,i)=>{const x=pad+i*step+step*.17,bh=Math.abs(v.value)/max*(h*(compact?.4:.37)),y=v.value>=0?h/2-bh:h/2;return `<rect x="${x}" y="${y}" width="${step*.66}" height="${bh}" rx="${compact?1:2}" fill="${v.value>=0?'#34bfa4':'#da747b'}"><title>${v.label}: ${v.value}</title></rect>`}).join('');

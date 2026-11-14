@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
 from breadth import count_breadth, parse_constituents
-from service import BREADTH_INTERVAL, Collector, RateGate
+from service import BREADTH_INTERVAL, Collector, RateGate, breadth_slot, seconds_to_next_slot
 
 
 SYMBOLS = [f"NSE:TEST{i}-EQ" for i in range(50)]
@@ -133,6 +133,64 @@ class BreadthTests(unittest.TestCase):
             self.assertFalse(await collector.refresh_breadth_if_idle(now))
             collector.refresh_breadth_roster.assert_not_awaited()
             collector.gate.try_acquire_low_priority.assert_not_awaited()
+        asyncio.run(scenario())
+
+    def test_breadth_slots_follow_the_clock_from_0915(self):
+        ist = ZoneInfo("Asia/Kolkata")
+        at = lambda h, m, s=0: datetime(2026, 11, 13, h, m, s, tzinfo=ist)
+        self.assertIsNone(breadth_slot(at(9, 14, 59)))
+        self.assertEqual(breadth_slot(at(9, 15)), "2026-11-13 09:15")
+        self.assertEqual(breadth_slot(at(9, 29, 59)), "2026-11-13 09:15")
+        self.assertEqual(breadth_slot(at(9, 30)), "2026-11-13 09:30")
+        self.assertEqual(breadth_slot(at(13, 12)), "2026-11-13 13:00")
+        self.assertEqual(breadth_slot(at(15, 29)), "2026-11-13 15:15")
+        self.assertIsNone(breadth_slot(at(15, 30)))
+        self.assertIsNone(breadth_slot(datetime(2026, 11, 14, 10, 0, tzinfo=ist)), "Saturday")
+        self.assertEqual(seconds_to_next_slot(at(13, 12, 0)), 3 * 60 + 3)
+        self.assertEqual(seconds_to_next_slot(at(9, 15, 3)), 15 * 60)
+
+    def test_one_refresh_per_quarter_hour_regardless_of_start_time(self):
+        async def scenario():
+            calls = []
+            response = {"s": "ok", "d": [{"n": symbol, "s": "ok", "v": {"lp": 101, "prev_close_price": 100}} for symbol in SYMBOLS]}
+            collector = Collector.__new__(Collector)
+            collector.fyers = SimpleNamespace(quotes=lambda payload: (calls.append(payload), response)[1])
+            collector.market = "open"
+            collector.status_mode = lambda: "live"
+            collector.chain_refreshing = collector.history_audit_running = False
+            collector.breadth_roster = SYMBOLS
+            collector.breadth = None
+            collector.store = SimpleNamespace(put_meta=lambda key, value: None)
+            collector.refresh_breadth_roster = AsyncMock(return_value=True)
+            collector.gate = SimpleNamespace(try_acquire_low_priority=AsyncMock(return_value=True))
+            collector.broadcast = AsyncMock()
+            ist = ZoneInfo("Asia/Kolkata")
+            # Started mid-slot at 13:07: refreshes for the 13:00 slot, then not again until 13:15.
+            self.assertTrue(await collector.refresh_breadth_if_idle(datetime(2026, 11, 13, 13, 7, tzinfo=ist)))
+            self.assertFalse(await collector.refresh_breadth_if_idle(datetime(2026, 11, 13, 13, 14, 59, tzinfo=ist)))
+            self.assertTrue(await collector.refresh_breadth_if_idle(datetime(2026, 11, 13, 13, 15, 3, tzinfo=ist)))
+            self.assertEqual(len(calls), 2)
+        asyncio.run(scenario())
+
+    def test_failed_refresh_retries_in_the_same_slot_after_five_minutes(self):
+        async def scenario():
+            collector = Collector.__new__(Collector)
+            collector.fyers = SimpleNamespace(quotes=lambda payload: {"s": "error", "message": "busy"})
+            collector.market = "open"
+            collector.status_mode = lambda: "live"
+            collector.chain_refreshing = collector.history_audit_running = False
+            collector.breadth_roster = SYMBOLS
+            collector.refresh_breadth_roster = AsyncMock(return_value=True)
+            collector.gate = SimpleNamespace(try_acquire_low_priority=AsyncMock(return_value=True))
+            now = datetime(2026, 11, 13, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+            self.assertFalse(await collector.refresh_breadth_if_idle(now))
+            self.assertIsNone(collector.breadth_slot_done)
+            self.assertFalse(await collector.refresh_breadth_if_idle(now), "waits 5 minutes before retrying")
+            collector.breadth_retry_at = 0
+            collector.fyers = SimpleNamespace(quotes=lambda payload: {"s": "ok", "d": []})
+            collector.breadth, collector.store, collector.broadcast = None, SimpleNamespace(put_meta=lambda *a: None), AsyncMock()
+            self.assertTrue(await collector.refresh_breadth_if_idle(now))
+            self.assertEqual(collector.breadth_slot_done, "2026-11-13 10:00")
         asyncio.run(scenario())
 
 

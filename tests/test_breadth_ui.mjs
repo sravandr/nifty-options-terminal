@@ -18,6 +18,8 @@ test('breadth labels partial, stale, closed and unavailable states',()=>{
   const value={advances:20,declines:24,unchanged:5,coverage:49,total:50,observedAt:at};
   assert.match(renderBreadthWidget(value,'open',at*1000+60_000),/49\/50/);
   assert.match(renderBreadthWidget(value,'open',at*1000+3_700_000),/Stale/);
+  assert.doesNotMatch(renderBreadthWidget(value,'open',at*1000+20*60_000),/Stale/,'one 15-minute refresh late is not stale');
+  assert.match(renderBreadthWidget(value,'open',at*1000+31*60_000),/Stale/,'two missed 15-minute refreshes is stale');
   assert.match(renderBreadthWidget(value,'closed',at*1000+3_700_000),/Last session/);
   assert.match(renderBreadthWidget(value,'closed',at*1000+3_700_000),/Last 10:00 · 49\/50/);
   assert.match(renderBreadthWidget(null,'open',at*1000),/breadth-unavailable/);

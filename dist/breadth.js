@@ -4,7 +4,8 @@ export function renderBreadthWidget(breadth, market, now=Date.now()){
   const a=Math.max(0,Math.min(50,Number(breadth.advances)||0)),d=Math.max(0,Math.min(50,Number(breadth.declines)||0)),u=Math.max(0,Math.min(50,Number(breadth.unchanged)||0));
   const coverage=a+d+u,partial=coverage<50,closed=market==='closed';
   const today=dateInIst(now),snapshotDay=dateInIst(at*1000);
-  const stale=!closed&&(now/1000-at>3600||snapshotDay!==today);
+  // Refreshed every 15 minutes: two missed refreshes (30 min) is stale.
+  const stale=!closed&&(now/1000-at>1800||snapshotDay!==today);
   const when=new Date(at*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
   const status=[closed?'Last session':stale?'Stale':'',partial?`${coverage}/50`:''].filter(Boolean).join(' · '),label=`NIFTY 50 breadth: ${a} advances, ${d} declines, ${u} unchanged; ${coverage} of 50 stocks; ${when} IST${status?`; ${status}`:''}`;
   const shortWhen=snapshotDay===today?new Date(at*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false}):when;

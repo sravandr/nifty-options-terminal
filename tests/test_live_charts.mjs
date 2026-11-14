@@ -2,31 +2,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bars, barCloseTime, barCountdown, normalizeChartView, rebaseChartView, synchronizedChartView, resetChartViews, setChartGridEnabled, setupCandleCharts, refreshCandleCharts, destroyCandleCharts } from '../dist/charts.js';
 import { ATM, EXPIRIES, candles, compactGexProfile, demoMarket, displayGexProfile, hasLiveCandles, setLiveHistory, setLiveState } from '../dist/data.js';
-import { renderQuickAnalysis } from '../dist/quick-analysis.js';
-import { contractAttractiveness } from '../dist/contract-attractiveness.js';
+import { renderDirection, renderQuickAnalysis } from '../dist/quick-analysis.js';
+import { contractAttractiveness, thetaHurdle } from '../dist/contract-attractiveness.js';
 
-test('intraday contract fit responds to synchronized premium moves and rejects sparse history', () => {
+test('contract quality scores cost and responsiveness; premium response is reported separately', () => {
   const start=Date.parse('2026-09-30T10:00:00+05:30')/1000;
   const bars=(first,last)=>Array.from({length:16},(_,i)=>({time:start+i*60,close:first+(last-first)*i/15}));
   const spotDown=bars(22800,22750),spotUp=bars(22800,22850);
   const premiumUp=bars(200,220),premiumDown=bars(200,180);
-  const quote={side:'PE',theta:-9.6,delta:-.52,bid:199,ask:201};
-  const inputs={spotBars:spotDown,optionBars:premiumUp,asOf:start+16*60};
+  const quote={side:'PE',theta:-60,delta:-.52,iv:12,bid:199,ask:201};
+  const inputs={spotBars:spotDown,optionBars:premiumUp,asOf:start+16*60,spot:22800};
   const pe=contractAttractiveness(quote,inputs);
-  assert.deepEqual(pe.components.map(part=>part.score),[5,1,5,5]);
+  assert.deepEqual(pe.components.map(part=>part.key),['liquidity','delta','theta']);
+  assert.deepEqual(pe.components.map(part=>part.score),[5,5,3]);
   assert.equal(pe.score,4.6);
-  assert.equal(pe.label,'Strong fit');
+  assert.equal(pe.label,'Excellent');
+  assert.equal(pe.response.score,5);
   const ce=contractAttractiveness({...quote,side:'CE',delta:.52},inputs);
-  assert.equal(ce.components[0].score,2);
-  assert.equal(ce.score,3.1);
-  assert.equal(contractAttractiveness({...quote,side:'CE',delta:.52},
-    {...inputs,spotBars:spotUp}).score,pe.score);
-  assert.equal(contractAttractiveness(quote,{...inputs,optionBars:premiumDown}).components[0].score,2);
-  assert.equal(contractAttractiveness(quote,{...inputs,optionBars:premiumUp.slice(1)}).available,false);
-  assert.equal(contractAttractiveness(quote,{...inputs,asOf:start+20*60}).available,false);
-  assert.equal(contractAttractiveness(quote,{...inputs,optionBars:[...premiumUp,{time:start+16*60,close:1}]}).score,pe.score);
+  assert.equal(ce.response.score,2);
+  assert.equal(ce.score,pe.score,'quality does not depend on the recent direction');
+  assert.equal(contractAttractiveness({...quote,side:'CE',delta:.52},{...inputs,spotBars:spotUp}).response.score,5);
+  assert.equal(contractAttractiveness(quote,{...inputs,optionBars:premiumDown}).response.score,2);
+  const sparse=contractAttractiveness(quote,{...inputs,optionBars:premiumUp.slice(1)});
+  assert.equal(sparse.response.score,null);
+  assert.equal(sparse.available,true);
+  assert.equal(contractAttractiveness(quote,{...inputs,asOf:start+20*60}).response.score,null);
+  assert.equal(contractAttractiveness(quote,{...inputs,optionBars:[...premiumUp,{time:start+16*60,close:1}]}).response.score,5);
+  const older=Array.from({length:5000},(_,i)=>({time:start-(5000-i)*60,close:22900}));
+  assert.equal(contractAttractiveness(quote,{...inputs,spotBars:[...older,...spotDown]}).response.score,5,'long histories use only the recent tail');
   assert.equal(contractAttractiveness({...quote,theta:0},inputs).available,false);
   assert.equal(contractAttractiveness(quote).available,false);
+});
+
+test('theta hurdle compares 15 minutes of theta through delta with the 15-minute 1σ move', () => {
+  const hurdle=thetaHurdle({theta:-60,delta:.5,iv:12},22800);
+  assert.ok(Math.abs(hurdle.points-4.8)<1e-9);
+  assert.ok(Math.abs(hurdle.sigma-22800*.12*Math.sqrt(15/(252*375)))<1e-9);
+  assert.equal(thetaHurdle({theta:-60,delta:.5,iv:0},22800),null);
+  assert.equal(thetaHurdle({theta:5,delta:.5,iv:12},22800),null);
 });
 
 test('quick analysis keeps five bars and identifies provisional factor scores', () => {
@@ -47,7 +60,8 @@ test('quick analysis keeps five bars and identifies provisional factor scores', 
   assert.match(html, /3\.80 \/ 5 · provisional/);
   assert.match(html, /No trade \/ wait/);
   assert.match(html, /possible range 2\.80–4\.80/);
-  assert.match(html, /Intraday contract fit/);
+  assert.match(html, /Contract quality/);
+  assert.match(html, /15M RESP/);
   assert.match(html, /<b>W<\/b>/);
   assert.match(html, /<b>R<\/b>/);
   assert.match(html, /0\.20W/);
@@ -69,11 +83,18 @@ test('complete intraday direction shows a bias only during a live open market', 
   const render = () => renderQuickAnalysis({ expiry, ce: ATM, pe: ATM, arrow: '' });
   setLiveState(feed);
   assert.match(render(), /Strong CE bias/);
+  assert.match(render(), /contract-assessment with-bias"><div class="contract-assessment-main"><span class="ca-name"><b>CE<\/b>/);
+  assert.match(render(), /<b>PE<\/b>[^]*?Against/);
   assert.doesNotMatch(render(), /provisional|factor-cell missing/);
   for (const patch of [{ market: 'closed' }, { mode: 'stale' }]) {
     setLiveState({ ...feed, ...patch });
     assert.match(render(), /No trade \/ wait/);
+    assert.doesNotMatch(render(), /With bias|Against/);
   }
+  setLiveState({ ...feed, direction: { ...feed.direction, score: 3, step: 2, sentiment: 'Neutral', action: 'No trade / wait' } });
+  assert.match(renderDirection(), /score-meter neutral/);
+  assert.match(renderDirection({ evidenceOpen: true }), /<details class="factor-details" open>/);
+  assert.doesNotMatch(renderDirection(), /factor-details" open/);
   setLiveState(null);
 });
 
@@ -397,4 +418,39 @@ test('GEX header pills compare distinct chain snapshots even when the page was e
   socket.onmessage({ data: JSON.stringify({ type: 'snapshot', state: nextDay }) });
   assert.match(root.innerHTML, /gex-metric-pill pending/);
   assert.doesNotMatch(root.innerHTML, /gex-metric-pill up|gex-metric-pill down/);
+});
+
+test('a setup turning ready raises one alert per setup and side', async () => {
+  const expiry = EXPIRIES[0], chain = {
+    expiry, atm: ATM, spot: 25000, observedAt: 1000000, rows: demoMarket.optionChain(expiry),
+    gex: demoMarket.gexSnapshot(expiry), analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' },
+  };
+  const feed = { mode: 'live', market: 'open', activity: { history: false, chain: false },
+    expiry, expiries: [expiry], chain, chains: { [expiry]: chain }, quotes: {}, trends: {}, setups: { fresh: true, setups: [] } };
+  const root = { innerHTML: '', addEventListener() {} };
+  const toasts = [];
+  const stack = { querySelectorAll: () => [], appendChild: node => toasts.push(node) };
+  const element = () => ({ dataset: {}, classList: { add() {} }, setAttribute() {}, addEventListener() {}, remove() {} });
+  globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root, hidden: false,
+    querySelectorAll: () => [], querySelector: selector => selector === '.toast-stack' ? stack : null,
+    createElement: element, body: { appendChild() {} }, addEventListener() {} };
+  globalThis.window = { innerWidth: 1920, addEventListener() {} };
+  globalThis.location = { hash: '#/', protocol: 'http:', host: '127.0.0.1:4174' };
+  globalThis.fetch = async () => ({ ok: true, json: async () => feed });
+  let socket;
+  globalThis.WebSocket = class { constructor() { socket = this; this.readyState = 1; } };
+  await import('../dist/app.js?setup-alert-test');
+  await new Promise(resolve => setImmediate(resolve));
+  const ready = at => ({ type: 'analysis', direction: null, setups: { fresh: true, at, setups: [
+    { key: 'range_breakout', name: 'Range breakout', state: 'ready', side: 'CE', at, summary: '45-min range broke up', room: 120, checks: [] }] } });
+  socket.onmessage({ data: JSON.stringify(ready(1000500)) });
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].innerHTML, /Range breakout · CE ready/);
+  assert.match(toasts[0].innerHTML, /room 120 pts/);
+  assert.match(toasts[0].className, /setup-toast side-ce/);
+  socket.onmessage({ data: JSON.stringify(ready(1000500)) });
+  socket.onmessage({ data: JSON.stringify(ready(1000800)) });
+  assert.equal(toasts.length, 1, 'same setup and side within 20 minutes alerts once');
+  socket.onmessage({ data: JSON.stringify(ready(1001800)) });
+  assert.equal(toasts.length, 2, 'after the cooldown it alerts again');
 });

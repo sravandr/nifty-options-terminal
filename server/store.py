@@ -62,6 +62,13 @@ class Store:
                   expiry TEXT NOT NULL, observed_at INTEGER NOT NULL,
                   data TEXT NOT NULL, PRIMARY KEY(expiry,observed_at));
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                -- Forward test: one row per setup signal; outcome is filled once 30 minutes have passed.
+                CREATE TABLE IF NOT EXISTS setup_signals (
+                  id INTEGER PRIMARY KEY, setup TEXT NOT NULL, side TEXT NOT NULL,
+                  fired_at INTEGER NOT NULL, data TEXT NOT NULL, outcome TEXT,
+                  UNIQUE(setup, side, fired_at));
+                CREATE TABLE IF NOT EXISTS journal (
+                  id INTEGER PRIMARY KEY, opened_at INTEGER NOT NULL, data TEXT NOT NULL);
                 -- No query filters candles by time alone; the primary key covers symbol+time.
                 DROP INDEX IF EXISTS candles_time;
             """)
@@ -293,6 +300,53 @@ class Store:
         return points
 
     # Metadata ----------------------------------------------------------------
+    # Setup signals (forward test) --------------------------------------------
+    def put_signal(self, signal: dict) -> bool:
+        """Record a signal once; a restart re-evaluating the same bar does not duplicate it."""
+        with self.connect() as db:
+            cursor = db.execute("INSERT OR IGNORE INTO setup_signals(setup,side,fired_at,data) VALUES (?,?,?,?)",
+                                (signal["setup"], signal["side"], signal["firedAt"], json.dumps(signal)))
+            return cursor.rowcount > 0
+
+    def signals(self, since: int) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT id,data,outcome FROM setup_signals WHERE fired_at>=? ORDER BY fired_at DESC",
+                              (since,)).fetchall()
+        return [{**json.loads(data), "id": row_id, "outcome": json.loads(outcome) if outcome else None}
+                for row_id, data, outcome in rows]
+
+    def set_signal_outcome(self, signal_id: int, outcome: dict):
+        with self.connect() as db:
+            db.execute("UPDATE setup_signals SET outcome=? WHERE id=?", (json.dumps(outcome), signal_id))
+
+    def last_signal_times(self, since: int) -> dict[tuple[str, str], int]:
+        with self.connect() as db:
+            rows = db.execute("SELECT setup,side,MAX(fired_at) FROM setup_signals WHERE fired_at>=? GROUP BY setup,side",
+                              (since,)).fetchall()
+        return {(setup, side): fired for setup, side, fired in rows}
+
+    # Trade journal -------------------------------------------------------------
+    def journal(self, limit: int = 300) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT id,data FROM journal ORDER BY opened_at DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        return [{**json.loads(data), "id": row_id} for row_id, data in rows]
+
+    def put_journal(self, entry: dict) -> int:
+        data = {key: value for key, value in entry.items() if key != "id"}
+        with self.connect() as db:
+            if entry.get("id"):
+                cursor = db.execute("UPDATE journal SET opened_at=?, data=? WHERE id=?",
+                                    (int(data["openedAt"]), json.dumps(data), int(entry["id"])))
+                if cursor.rowcount == 0:
+                    raise KeyError(entry["id"])
+                return int(entry["id"])
+            return db.execute("INSERT INTO journal(opened_at,data) VALUES (?,?)",
+                              (int(data["openedAt"]), json.dumps(data))).lastrowid
+
+    def delete_journal(self, entry_id: int) -> bool:
+        with self.connect() as db:
+            return db.execute("DELETE FROM journal WHERE id=?", (int(entry_id),)).rowcount > 0
+
     def put_meta(self, key: str, value: str):
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))

@@ -6,11 +6,14 @@ import asyncio
 import bisect
 import contextlib
 import json
+import math
 import logging
 import os
 import re
 import secrets
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -23,9 +26,10 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
 
-from analytics import _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20
+from analytics import _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20, session_strike_oi
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
 from news import NewsCache
+from setups import evaluate_setups, signal_outcome, summarize_signals
 from store import Store, session_bounds
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
 
@@ -44,7 +48,23 @@ LOG = logging.getLogger("terminal")
 HISTORY_LOOKBACK_DAYS = 93
 HISTORY_CHUNK_DAYS = 30
 HISTORY_AUDIT_INTERVAL = 900
-BREADTH_INTERVAL = 1800
+BREADTH_INTERVAL = 900          # NIFTY 50 breadth: one refresh per clock quarter-hour from 09:15 IST
+BREADTH_RETRY = 300             # a failed refresh retries within its quarter-hour after 5 minutes
+
+
+def breadth_slot(now: datetime) -> str | None:
+    """The clock-aligned 15-minute slot (09:15, 09:30 … 15:15 IST) containing `now`, or None outside the session."""
+    minutes = now.hour * 60 + now.minute
+    if now.weekday() >= 5 or not 9 * 60 + 15 <= minutes < 15 * 60 + 30:
+        return None
+    start = 9 * 60 + 15 + (minutes - (9 * 60 + 15)) // 15 * 15
+    return f"{now.date().isoformat()} {start // 60:02d}:{start % 60:02d}"
+
+
+def seconds_to_next_slot(now: datetime) -> float:
+    """Seconds until just after the next quarter-hour boundary (:00, :15, :30, :45)."""
+    into = (now.minute % 15) * 60 + now.second + now.microsecond / 1e6
+    return 15 * 60 - into + 3
 CHAIN_INTERVAL = 180
 # The selected expiry and the nearest few refresh every CHAIN_INTERVAL; later
 # (mostly monthly/quarterly) expiries change slowly and refresh less often.
@@ -59,6 +79,8 @@ QUOTE_FIELDS = (("avg_trade_price", "vwap"), ("tot_buy_qty", "buyQty"), ("tot_se
                 ("high_price", "high"), ("low_price", "low"), ("prev_close_price", "prevClose"),
                 ("vol_traded_today", "volume"), ("chp", "changePercent"))
 INTRADAY_WINDOW = 30 * 60
+SIGNAL_COOLDOWN = 20 * 60          # one signal per setup and side per 20 minutes
+SIGNAL_LOOKBACK_DAYS = 30
 
 
 def is_market_candle_time(timestamp: int) -> bool:
@@ -278,6 +300,7 @@ class Collector:
                 "futureSymbol": self.future_symbol,
                 "trends": {expiry: self.store.chain_trend(expiry) for expiry in self.chains},
                 "direction": self.direction(spot_history, now),
+                "setups": self.setups if getattr(self, "setups", None) else self.setup_snapshot(now=now),
                 "realizedVolatility20": realized_volatility_20(spot_history, now)}
 
     def structure(self):
@@ -290,6 +313,75 @@ class Collector:
         if spot_history is None:
             spot_history = self.recent_candles(SPOT)
         return directional_meter(spot_history, self.recent_candles(self.future_symbol, 2), now=now)
+
+    # Setups -------------------------------------------------------------------
+    # Evaluated once per completed minute from the in-memory candle cache (about 3 ms);
+    # nothing here runs per tick or touches FYERS.
+    def setup_snapshot(self, direction=None, now=None):
+        if not self.chain or not self.future_symbol:
+            return None
+        now = int(now or time.time())
+        try:
+            spot = self.recent_candles(SPOT)
+            spot = spot[bisect.bisect_left(spot, now - 6 * 86400, key=lambda row: row["time"]):]
+            future = self.recent_candles(self.future_symbol, 2)
+            return evaluate_setups(spot, future, self.chain, direction or self.direction(None, now), now)
+        except Exception:
+            LOG.exception("setup evaluation failed")
+            return None
+
+    def record_signals(self, snapshot: dict | None):
+        """Save each newly ready setup once (forward test). Only from a live, fresh feed."""
+        if not snapshot or not snapshot.get("fresh") or self.status_mode() != "live" or self.market != "open":
+            return
+        last = self.__dict__.get("signal_last")
+        if last is None:
+            last = self.signal_last = self.store.last_signal_times(int(time.time()) - 86400)
+        rows = sorted(self.chain.get("rows") or [], key=lambda row: row["strike"])
+        strikes = [row["strike"] for row in rows]
+        step = min((b - a for a, b in zip(strikes, strikes[1:]) if b > a), default=50)
+        for setup in snapshot["setups"]:
+            if setup["state"] != "ready" or not setup.get("side") or not setup.get("at"):
+                continue
+            key = (setup["key"], setup["side"])
+            if setup["at"] - last.get(key, 0) < SIGNAL_COOLDOWN:
+                continue
+            side = setup["side"].lower()
+            atm = self.chain.get("atm")
+            legs = []
+            for role, strike in (("atm", atm), ("itm1", atm - step if side == "ce" else atm + step)):
+                row = next((item for item in rows if item["strike"] == strike), None)
+                symbol = row[side].get("symbol") if row else None
+                if not symbol:
+                    continue
+                premium = (self.quotes.get(symbol) or {}).get("ltp") or row[side].get("ltp")
+                legs.append({"role": role, "strike": strike, "symbol": symbol, "premium": premium})
+            signal = {"setup": setup["key"], "name": setup["name"], "side": setup["side"], "firedAt": setup["at"],
+                      "expiry": self.chain.get("expiry"), "spot": snapshot.get("spot"), "level": setup.get("level"),
+                      "summary": setup.get("summary"), "room": setup.get("room"), "invalidation": setup.get("invalidation"),
+                      "checks": setup.get("checks"), "legs": legs}
+            with contextlib.suppress(Exception):
+                if self.store.put_signal(signal):
+                    LOG.info("setup signal: %s %s at %s", setup["name"], setup["side"], setup["at"])
+                last[key] = setup["at"]
+
+    def signal_log(self, days: int) -> dict:
+        """Signals with outcomes; finished outcomes are computed once and saved. Runs in a worker thread."""
+        now = int(time.time())
+        signals = self.store.signals(now - days * 86400)
+        for signal in signals:
+            if signal.get("outcome", {}) and signal["outcome"].get("complete"):
+                continue
+            fired = int(signal["firedAt"])
+            if now < fired + 60:
+                continue
+            symbols = [SPOT] + [leg["symbol"] for leg in signal.get("legs") or []]
+            bars = self.store.candles_between(symbols, fired - 60, fired + 31 * 60)
+            outcome = signal_outcome(signal, bars.get(SPOT, []), bars, now)
+            signal["outcome"] = outcome
+            if outcome.get("complete"):
+                self.store.set_signal_outcome(signal["id"], outcome)
+        return {"signals": signals, "stats": summarize_signals(signals), "days": days}
 
     async def call(self, method: str, data=None):
         if not self.fyers:
@@ -567,7 +659,11 @@ class Collector:
                 self.store.put_candles(symbol, candles, "stream")
                 self._cache_merge_stream(symbol, candles)
             if complete:
-                await self.broadcast({"type": "analysis", "direction": self.direction()})
+                now = int(time.time())
+                direction = self.direction(None, now)
+                self.setups = self.setup_snapshot(direction, now)
+                self.record_signals(self.setups)
+                await self.broadcast({"type": "analysis", "direction": direction, "setups": self.setups})
             if self.changed_quotes:
                 changed = self.changed_quotes
                 self.changed_quotes = {}
@@ -814,9 +910,11 @@ class Collector:
     async def refresh_breadth_if_idle(self, now: datetime | None = None) -> bool:
         now = now or datetime.now(IST)
         market_minutes = now.hour * 60 + now.minute
+        slot = breadth_slot(now)
         if (not self.fyers or self.market != "open" or self.status_mode() != "live" or
-                not 9 * 60 + 15 <= market_minutes < 15 * 60 + 30 or
-                time.monotonic() - self.breadth_last_attempt < BREADTH_INTERVAL or
+                not 9 * 60 + 15 <= market_minutes < 15 * 60 + 30 or slot is None or
+                slot == getattr(self, "breadth_slot_done", None) or
+                time.monotonic() < getattr(self, "breadth_retry_at", 0.0) or
                 self.chain_refreshing or self.history_audit_running):
             return False
         try:
@@ -827,6 +925,7 @@ class Collector:
                     not await self.gate.try_acquire_low_priority():
                 return False
             self.breadth_last_attempt = time.monotonic()
+            self.breadth_slot_done = slot
             response = await asyncio.to_thread(
                 self.fyers.quotes, {"symbols": ",".join(self.breadth_roster)})
             if response.get("s") != "ok":
@@ -839,14 +938,17 @@ class Collector:
             return True
         except Exception as exc:
             # Breadth is optional. It must never set the main collector error or sync status.
-            self.breadth_last_attempt = time.monotonic() - BREADTH_INTERVAL + 300
+            self.breadth_slot_done = None
+            self.breadth_retry_at = time.monotonic() + BREADTH_RETRY
             LOG.info("breadth refresh deferred: %s", exc)
             return False
 
     async def breadth_loop(self, generation: int):
         while self.fyers and generation == self.generation:
             await self.refresh_breadth_if_idle()
-            await asyncio.sleep(60)
+            # Wake just after each quarter-hour so the refresh lands on the clock; otherwise
+            # recheck every minute (a busy chain refresh or history audit defers it).
+            await asyncio.sleep(min(60.0, seconds_to_next_slot(datetime.now(IST))))
 
 
 collector = Collector()
@@ -1030,7 +1132,8 @@ async def chain_session(request):
     keys = ("observedAt", "spot", "atm", "straddle", "atmIv", "pcr", "nearOi", "maxPain", "maxCeOi", "maxPeOi", "future")
     points = [{("time" if key == "observedAt" else key): row.get(key) for key in keys} for row in rows]
     return json_response({"expiry": expiry, "points": points, "observedAt": chain["observedAt"],
-                          "sessionStart": session_start, "sessionEnd": session_end})
+                          "sessionStart": session_start, "sessionEnd": session_end,
+                          "strikeOi": session_strike_oi(rows, chain)})
 
 
 async def select_expiry(request):
@@ -1065,6 +1168,139 @@ async def watch_contract(request):
     collector.refresh_subscriptions()
     collector.history_wakeup.set()
     return web.json_response({"symbol": symbol})
+
+
+async def setup_log(request):
+    try:
+        days = max(1, min(90, int(request.query.get("days", SIGNAL_LOOKBACK_DAYS))))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Invalid days") from exc
+    return json_response(await asyncio.to_thread(collector.signal_log, days))
+
+
+def clean_journal(body: dict) -> dict:
+    """Validate one journal entry; the browser is trusted only for these fields."""
+    def number(key, required=True, positive=True):
+        value = body.get(key)
+        if value in (None, ""):
+            if required:
+                raise ValueError(f"{key} is required")
+            return None
+        value = float(value)
+        if not math.isfinite(value) or (positive and value <= 0):
+            raise ValueError(f"{key} must be a positive number")
+        return value
+    side = body.get("side")
+    if side not in ("CE", "PE"):
+        raise ValueError("side must be CE or PE")
+    entry = {"openedAt": int(number("openedAt")), "closedAt": int(number("closedAt", False) or 0) or None,
+             "expiry": str(body.get("expiry") or "")[:20], "side": side, "strike": number("strike"),
+             "qty": int(number("qty")), "entry": number("entry"), "exit": number("exit", False),
+             "setup": str(body.get("setup") or "")[:40] or None, "note": str(body.get("note") or "")[:500],
+             "withBias": body.get("withBias") if body.get("withBias") in ("with", "against", "none") else None}
+    context = body.get("context")
+    if isinstance(context, dict) and len(json.dumps(context)) <= 4000:
+        entry["context"] = context
+    if body.get("id") not in (None, ""):
+        entry["id"] = int(body["id"])
+    return entry
+
+
+async def journal_list(request):
+    return json_response({"entries": await asyncio.to_thread(collector.store.journal)})
+
+
+async def journal_save(request):
+    try:
+        entry = clean_journal(await request.json())
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    try:
+        entry_id = await asyncio.to_thread(collector.store.put_journal, entry)
+    except KeyError as exc:
+        raise web.HTTPNotFound(text="Journal entry not found") from exc
+    return json_response({"id": entry_id})
+
+
+async def journal_delete(request):
+    try:
+        entry_id = int((await request.json()).get("id"))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid id") from exc
+    if not await asyncio.to_thread(collector.store.delete_journal, entry_id):
+        raise web.HTTPNotFound(text="Journal entry not found")
+    return json_response({"deleted": entry_id})
+
+
+# Backtest -----------------------------------------------------------------------
+# A separate, below-normal-priority process with a read-only database connection. It is
+# refused during market hours (09:00–15:45 IST on weekdays) and stopped if the market opens.
+BACKTEST_RESULT = LOCAL / "backtest-result.json"
+BACKTEST_PROGRESS = LOCAL / "backtest-progress.json"
+
+
+def backtest_blocked(now: float | None = None) -> str:
+    local = datetime.fromtimestamp(now or time.time(), IST)
+    minute = local.hour * 60 + local.minute
+    if local.weekday() < 5 and 9 * 60 <= minute <= 15 * 60 + 45:
+        return "Backtests run outside market hours (after 15:45 IST or before 09:00) so they cannot slow the live feed."
+    return ""
+
+
+def read_json(path: Path):
+    with contextlib.suppress(OSError, ValueError):
+        return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+async def watch_backtest(process):
+    """Stop the backtest if the market opens; otherwise wait for it to finish."""
+    while process.returncode is None:
+        if backtest_blocked():
+            LOG.info("stopping backtest: market hours")
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+            BACKTEST_PROGRESS.write_text(json.dumps({"running": False, "error": "Stopped: market hours began."}), encoding="utf-8")
+            break
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(process.wait(), 10)
+    collector.backtest_process = None
+
+
+async def backtest_status(request):
+    process = getattr(collector, "backtest_process", None)
+    progress = read_json(BACKTEST_PROGRESS) or {}
+    # Polls while running pass result=0: the saved result can be large, so it is read only when asked.
+    result = await asyncio.to_thread(read_json, BACKTEST_RESULT) if request.query.get("result") != "0" else None
+    return json_response({"running": process is not None and process.returncode is None, "progress": progress,
+                          "blocked": backtest_blocked(), "result": result})
+
+
+async def backtest_start(request):
+    reason = backtest_blocked()
+    if reason:
+        raise web.HTTPConflict(text=reason)
+    process = getattr(collector, "backtest_process", None)
+    if process is not None and process.returncode is None:
+        raise web.HTTPConflict(text="A backtest is already running")
+    try:
+        days = max(5, min(120, int((await request.json()).get("days", 40))))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid days") from exc
+    BACKTEST_PROGRESS.write_text(json.dumps({"running": True, "stage": "Starting", "done": 0, "total": days,
+                                             "startedAt": int(time.time())}), encoding="utf-8")
+    flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if os.name == "nt" else 0
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, str(ROOT / "server" / "backtest.py"), "--db", str(LOCAL / "terminal.sqlite3"),
+        "--days", str(days), "--out", str(BACKTEST_RESULT), "--progress", str(BACKTEST_PROGRESS),
+        cwd=str(ROOT), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        **({"creationflags": flags} if flags else {}))
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.setpriority(os.PRIO_PROCESS, process.pid, 10)
+    collector.backtest_process = process
+    collector.tasks.append(asyncio.create_task(watch_backtest(process)))
+    return json_response({"started": True, "days": days})
 
 
 async def stream(request):
@@ -1108,6 +1344,10 @@ async def shutdown(app):
     waits for open handlers before exiting, so close them (and stop the loops) right away."""
     for task in collector.tasks + collector.feed_tasks:
         task.cancel()
+    process = getattr(collector, "backtest_process", None)
+    if process is not None and process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
     if collector.socket:
         with contextlib.suppress(Exception):
             collector.socket.close_connection()
@@ -1149,6 +1389,12 @@ def make_app():
     app.router.add_get("/api/news", news)
     app.router.add_post("/api/selection", select_expiry)
     app.router.add_post("/api/watch", watch_contract)
+    app.router.add_get("/api/setups/log", setup_log)
+    app.router.add_get("/api/journal", journal_list)
+    app.router.add_post("/api/journal", journal_save)
+    app.router.add_post("/api/journal/delete", journal_delete)
+    app.router.add_get("/api/backtest", backtest_status)
+    app.router.add_post("/api/backtest", backtest_start)
     app.router.add_get("/api/stream", stream)
     app.router.add_get("/", index)
     app.router.add_static("/", ROOT / "dist")

@@ -64,6 +64,28 @@ def _max_pain(rows: list[dict]):
     return best
 
 
+def session_strike_oi(points: list[dict], chain: dict, count: int = 3) -> dict:
+    """CE/PE OI of the current ATM and `count` listed strikes on each side through the session.
+
+    Reads the per-strike OI already kept in each summary row; no chain is re-parsed.
+    The strike set is fixed by the latest chain's ATM, so each line is one contract.
+    """
+    rows = sorted(chain.get("rows") or [], key=lambda row: row["strike"])
+    atm = chain.get("atm")
+    if not rows or atm is None:
+        return {"atm": atm, "strikes": [], "series": []}
+    index = min(range(len(rows)), key=lambda i: abs(rows[i]["strike"] - atm))
+    selected = rows[max(0, index - count): index + count + 1]
+    keys = [str(row["strike"]) for row in selected]
+    series = []
+    for point in points:
+        observed, strike_oi = point.get("observedAt"), point.get("strikeOi")
+        if not observed or not strike_oi:
+            continue
+        series.append({"time": observed, "oi": [strike_oi.get(key) for key in keys]})
+    return {"atm": rows[index]["strike"], "strikes": [row["strike"] for row in selected], "series": series}
+
+
 def chain_summary(chain: dict) -> dict:
     """Compact, per-snapshot values used by session charts and trends.
 

@@ -188,9 +188,11 @@ class FinalCandleTests(unittest.TestCase):
             minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
             with FakeClock(minute + 30.0) as clock:
                 collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 30, "vol_traded_today": 1000})
+                clock.now = minute + 58.3
                 collector.tick({"symbol": "F", "ltp": 101.0, "last_traded_time": minute + 58, "vol_traded_today": 1500})
                 clock.now = minute + 59.4
                 await one_flush(collector)
+                clock.now = minute + 59.7
                 collector.tick({"symbol": "F", "ltp": 104.5, "last_traded_time": minute + 59, "vol_traded_today": 2400})
                 clock.now = minute + 60.2
                 await one_flush(collector)
@@ -247,6 +249,7 @@ class CandleMergeTests(unittest.TestCase):
             minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
             with FakeClock(minute + 30.0) as clock:
                 collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 30, "vol_traded_today": 1000})
+                clock.now = minute + 59.8
                 collector.tick({"symbol": "F", "ltp": 101.0, "last_traded_time": minute + 58, "vol_traded_today": 1500})
                 collector.tick({"symbol": "F", "ltp": 104.5, "last_traded_time": minute + 59, "vol_traded_today": 2400})
                 clock.now = minute + 60.2
@@ -428,6 +431,74 @@ class VolumeBaselineTests(unittest.TestCase):
         future_days = [days for symbol, days in asked if symbol == "FUT"]
         self.assertEqual(len(future_days), 2)
         self.assertTrue(all(days >= 10 for days in future_days), future_days)   # covers 5 sessions plus weekends and holidays
+
+
+class ClockSkewTests(unittest.TestCase):
+    """Step 12 (M12): live/stale and the minute boundary do not depend on the PC clock matching the exchange."""
+
+    def setUp(self):
+        self.real_monotonic = service._monotonic
+        self.mono = 1000.0
+        service._monotonic = lambda: self.mono
+
+    def tearDown(self):
+        service._monotonic = self.real_monotonic
+
+    @staticmethod
+    def collector():
+        collector = Collector.__new__(Collector)
+        collector.quotes, collector.changed_quotes, collector.pending_candles = {}, {}, {}
+        collector.last_tick, collector.socket_online, collector.socket = 0, True, object()
+        collector.app_id = collector.secret = collector.token = "x"
+        return collector
+
+    def test_feed_is_live_while_ticks_arrive_even_if_the_pc_clock_is_20_seconds_ahead(self):
+        collector = self.collector()
+        exchange = int(datetime(2026, 11, 13, 10, 0, 30, tzinfo=IST).timestamp())
+        with FakeClock(exchange + 20.0):                       # PC clock 20 s ahead of the exchange
+            collector.tick({"symbol": "S", "ltp": 25000.0, "exch_feed_time": exchange})
+            self.assertEqual(collector.status_mode(), "live")
+            self.mono += 14
+            self.assertEqual(collector.status_mode(), "live")
+            self.mono += 2                                     # 16 s with no tick received
+            self.assertEqual(collector.status_mode(), "stale")
+            collector.tick({"symbol": "S", "ltp": 25001.0, "exch_feed_time": exchange + 16})
+            self.assertEqual(collector.status_mode(), "live")
+
+    def test_a_collector_that_never_received_a_tick_is_not_live(self):
+        collector = self.collector()
+        self.assertEqual(collector.status_mode(), "stale")
+
+    def test_exchange_clock_estimate_follows_recent_ticks_and_ignores_old_trade_times(self):
+        collector = self.collector()
+        exchange = int(datetime(2026, 11, 13, 10, 0, 30, tzinfo=IST).timestamp())
+        with FakeClock(exchange + 5.0):                        # PC clock 5 s ahead
+            self.assertEqual(collector.exchange_now(), exchange + 5.0)     # no tick yet: the PC clock
+            collector.tick({"symbol": "S", "ltp": 25000.0, "exch_feed_time": exchange})
+            self.assertEqual(collector.exchange_now(), exchange)
+            # An illiquid option reports a trade from 40 minutes ago: not a clock reading.
+            collector.tick({"symbol": "O", "ltp": 12.0, "last_traded_time": exchange - 2400})
+            self.assertEqual(collector.exchange_now(), exchange)
+            self.mono += 300                                   # no ticks for 5 minutes: fall back to the PC clock
+            self.assertEqual(collector.exchange_now(), exchange + 5.0)
+
+    def test_minute_is_not_closed_early_when_the_pc_clock_is_ahead(self):
+        async def run(store):
+            collector = flush_collector(store)
+            minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
+            with FakeClock(minute + 57.0 + 5) as clock:        # exchange 10:00:57, PC 10:01:02
+                collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 57, "vol_traded_today": 1000})
+                await one_flush(collector)
+                self.assertEqual(store.candles("F"), [])       # the exchange minute has not ended
+                self.assertIn(("F", minute), collector.pending_candles)
+                clock.now = minute + 61.0 + 5                  # exchange 10:01:01
+                collector.tick({"symbol": "F", "ltp": 101.0, "last_traded_time": minute + 61, "vol_traded_today": 1100})
+                await one_flush(collector)
+                self.assertEqual([bar["time"] for bar in store.candles("F")], [minute])
+
+        with TempStore() as store:
+            service._monotonic = self.real_monotonic           # the event loop needs the real clock
+            asyncio.run(run(store))
 
 
 if __name__ == "__main__":

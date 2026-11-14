@@ -84,6 +84,14 @@ SIGNAL_COOLDOWN = 20 * 60          # one signal per setup and side per 20 minute
 SIGNAL_LOOKBACK_DAYS = 30
 
 
+# Feed freshness is measured on this monotonic clock from when ticks arrive, never by comparing
+# the exchange's timestamps with the PC's wall clock (the two can differ by many seconds).
+_monotonic = time.monotonic
+STALE_AFTER = 15               # seconds without a tick before the feed reads "stale"
+CLOCK_OFFSET_WINDOW = 60       # seconds a measured exchange-vs-PC clock offset stays in use
+CLOCK_OFFSET_LIMIT = 120       # a larger difference is an old trade time, not a clock reading
+
+
 # A 1-minute candle is kept only inside the session (09:15-15:40 IST, see market_session).
 is_market_candle_time = is_session_time
 
@@ -317,9 +325,24 @@ class Collector:
 
     # State -------------------------------------------------------------------
     def status_mode(self):
-        age = time.time() - self.last_tick if self.last_tick else 1e9
+        received = getattr(self, "last_tick_received", None)
+        age = _monotonic() - received if received is not None else 1e9
         return "setup" if not self.app_id or not self.secret else "login" if not self.token else (
-            "live" if self.socket_online and age < 15 else "stale" if self.socket_online else "offline")
+            "live" if self.socket_online and age < STALE_AFTER else "stale" if self.socket_online else "offline")
+
+    def exchange_now(self) -> float:
+        """The exchange's clock, estimated from recent tick timestamps; the PC clock when none are recent."""
+        offset, at = getattr(self, "clock_offset", (0.0, None))
+        return time.time() + (offset if at is not None and _monotonic() - at <= 2 * CLOCK_OFFSET_WINDOW else 0.0)
+
+    def _note_clock(self, timestamp: int, received: float):
+        """Track how far exchange timestamps run from the PC clock (largest recent value: least delay)."""
+        offset, now = timestamp - received, _monotonic()
+        if abs(offset) > CLOCK_OFFSET_LIMIT:
+            return
+        held, at = getattr(self, "clock_offset", (0.0, None))
+        if at is None or offset > held or now - at > CLOCK_OFFSET_WINDOW:
+            self.clock_offset = (offset, now)
 
     def activity(self):
         return {"history": bool(getattr(self, "history_audit_running", False)),
@@ -648,6 +671,8 @@ class Collector:
         if not is_market_candle_time(timestamp):
             return
         self.last_tick = max(self.last_tick, timestamp)
+        self.last_tick_received = _monotonic()
+        self._note_clock(timestamp, received)
         # Per-minute traded volume from the cumulative day volume. The first update
         # after a (re)start has no baseline and contributes nothing.
         states = self.__dict__.setdefault("tick_state", {})
@@ -693,7 +718,8 @@ class Collector:
                                           "market": notice[1], "error": notice[2],
                                           "lastTick": self.last_tick,
                                           "activity": self.activity()})
-            cutoff = int(time.time()) // 60 * 60
+            # The minute ends on the exchange's clock: a PC clock running ahead must not close it early.
+            cutoff = int(self.exchange_now()) // 60 * 60
             complete = {}
             for (symbol, minute), candle in list(self.pending_candles.items()):
                 if minute < cutoff:

@@ -145,6 +145,35 @@ def select_nifty_future(master: dict, now: float) -> str:
     return min(candidates)[1]
 
 
+_WEEKLY_MONTH = {**{str(n): n for n in range(1, 10)}, "O": 10, "N": 11, "D": 12}
+_MONTHS = {name: n for n, name in enumerate(
+    ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)}
+
+
+def symbol_expiry(symbol: str):
+    """(year, month, day) of a NIFTY option symbol; day is None for a monthly contract. None if unrecognised."""
+    weekly = re.fullmatch(r"NSE:NIFTY(\d\d)([1-9OND])(\d\d)\d+(?:CE|PE)", symbol or "")
+    if weekly:
+        return 2000 + int(weekly[1]), _WEEKLY_MONTH[weekly[2]], int(weekly[3])
+    monthly = re.fullmatch(r"NSE:NIFTY(\d\d)([A-Z]{3})\d+(?:CE|PE)", symbol or "")
+    if monthly and monthly[2] in _MONTHS:
+        return 2000 + int(monthly[1]), _MONTHS[monthly[2]], None
+    return None
+
+
+def chain_matches_expiry(chain: dict, expiry: str) -> bool:
+    """False only when the chain's contracts clearly belong to another expiry."""
+    try:
+        wanted = datetime.strptime(expiry, "%d %b %Y")
+    except ValueError:
+        return True
+    rows = chain.get("rows") or []
+    found = symbol_expiry(rows[len(rows) // 2]["ce"].get("symbol")) if rows else None
+    if found is None:
+        return True
+    return found[:2] == (wanted.year, wanted.month) and found[2] in (None, wanted.day)
+
+
 def _master_future(path: Path, download: bool) -> str:
     """Download (when due) and scan the large FYERS master off the event loop."""
     if download:
@@ -705,8 +734,11 @@ class Collector:
     async def fetch_chain(self, target: str | None = None):
         params = {"symbol": SPOT, "strikecount": 50, "greeks": "1"}
         chosen = target or self.expiry
-        if chosen and chosen in self.expiry_map:
-            params["timestamp"] = self.expiry_map[chosen]
+        # The expiry this request asks for. It is fixed here, before the network call: the
+        # selection can change while the call is in flight, and the reply must keep this label.
+        requested = chosen if chosen and chosen in self.expiry_map else None
+        if requested:
+            params["timestamp"] = self.expiry_map[requested]
         response = await self.call("optionchain", params)
         data = response.get("data") or {}
         mapping = {datetime.strptime(item["date"], "%d-%m-%Y").strftime("%d %b %Y").upper(): str(item["expiry"])
@@ -718,12 +750,16 @@ class Collector:
             self.expiry = next(iter(self.expiry_map), self.expiry)
         if not self.expiry:
             raise RuntimeError("FYERS returned no active expiry")
-        chain = normalize_chain(response, chosen if target else self.expiry, int(time.time()))
+        # A request without an expiry (the list was not known yet) returns the nearest one.
+        label = requested or next(iter(mapping), None) or chosen or self.expiry
+        chain = normalize_chain(response, label, int(time.time()))
+        if not chain_matches_expiry(chain, label):
+            raise ValueError(f"FYERS returned another expiry's contracts for {label}; snapshot discarded")
         with contextlib.suppress(Exception):
             chain["intraday"] = await self.intraday_for(chain)
         self.chains[chain["expiry"]] = chain
         self.chain_fetched_at[chain["expiry"]] = time.time()
-        if not target or target == self.expiry:
+        if chain["expiry"] == self.expiry:
             self.chain = chain
         self.store.put_chain(chain, response)
         self.store.put_meta("selected_expiry", self.expiry)

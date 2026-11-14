@@ -280,3 +280,30 @@ Steps 1 to 5 remove every High finding and do not depend on each other.
 5. **Spot and futures axis.** No decimals. Tick values will be round numbers so a whole-point label sits exactly on its line. This applies in step 10.
 
 Steps run: 1 to 14 in order, one commit each.
+
+---
+
+## Fix log (steps 1 to 14 done on branch `fable-review`)
+
+Each step is one commit with a failing test written first. Tests are in `tests/test_review_fixes.py` and `tests/test_review_fixes.mjs`. After step 14: 95 Node tests and 118 Python tests pass.
+
+| Step | Finding | Status |
+|---|---|---|
+| 1 | H1 chain filed under the wrong expiry | Fixed |
+| 2 | H2 chart missed the last half-second of each minute | Fixed |
+| 3 | H3 hole after a reconnect; off-screen series never refreshed | Fixed |
+| 4 | H4 Analytics premium card showed months as "session" | Fixed |
+| 5 | H5 demo numbers in live mode | Fixed |
+| 6 | M6, L18 split minutes lost volume; fragments replaced saved candles | Fixed |
+| 7 | M11, L15 session hours in 36 places; now 09:15–15:40 in one module per side | Fixed |
+| 8 | M7 Monday volume gap and "every open is a spike" | Fixed (changes the V factor and setup volume checks) |
+| 9 | M8 OI shading and bars pinned at full on live data | Fixed |
+| 10 | M9 axis labels off their lines; GEX levels panel now 10 strikes around spot | Fixed. Spot and futures tags stay without decimals (decision 5). The wall lines on the candle chart still stretch its price axis (not changed, decision 4). |
+| 11 | M10, L16 header price had three writers; basis always green | Fixed |
+| 12 | M12 stale/live depended on the PC clock | Fixed |
+| 13 | L13, L14 ATM IV halved; zero bid replaced; chain without spot | Fixed |
+| 14 | Section 5 direction score and chain modelling blocked the event loop | Fixed |
+
+Not done (step 15, optional): splitting `app.js` and `Collector`, the shared `self.error` string (L17), the autostart task (L19), backtest look-back differing from live (L20), tests opening the production database (L21). VWAP is still computed in five places.
+
+Not verified: nothing here has run against a live FYERS session. The feed fixes (steps 1, 2, 3, 6, 12) are tested with simulated ticks only.

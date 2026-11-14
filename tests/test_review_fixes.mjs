@@ -295,3 +295,29 @@ test('Terminal GEX panel plots 10 bars even when the walls are far from spot', a
   assert.match(root.innerHTML, /10 of 41 strikes plotted/);
   assert.match(root.innerHTML, /CALL WALL<\/span><b>26,000<\/b>/);   // the wall value is still listed
 });
+
+// Step 11 (M10, L16) -----------------------------------------------------------
+test('chart header price has one source: the live quote, else the last candle; basis colour follows its sign', async () => {
+  const chain = liveState();
+  const quotes = { 'NSE:NIFTY50-INDEX': { symbol: 'NSE:NIFTY50-INDEX', ltp: 25010.5 }, F: { symbol: 'F', ltp: 25000 } };
+  const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1'], quotes, futureSymbol: 'F', trends: {} };
+  setLiveState(feed);
+  const bar = close => [{ time: minute, open: close, high: close, low: close, close, volume: 1 }];
+  setLiveHistory('spot', 'E1', 'CE', 25050, 'NSE:NIFTY50-INDEX', bar(24990), true);   // candle close differs from the quote
+  setLiveHistory('vix', 'E1', 'CE', 25050, 'NSE:INDIAVIX-INDEX', bar(13.25), true);    // no VIX quote yet
+  const root = { innerHTML: '', addEventListener() {} };
+  globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root,
+    querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+  globalThis.window = { innerWidth: 1920, addEventListener() {} };
+  globalThis.location = { hash: '#/', protocol: 'http:', host: '127.0.0.1:4174' };
+  globalThis.fetch = async url => String(url) === '/api/state' ? { ok: true, json: async () => feed } : { ok: false, status: 503, text: async () => '' };
+  globalThis.WebSocket = class { constructor() { this.readyState = 1; } };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  await import('../dist/app.js?header-price-test');
+  await new Promise(resolve => setImmediate(resolve));
+  const header = label => root.innerHTML.match(new RegExp(`aria-label="${label} chart">.*?<div class="chart-price"><strong>([^<]+)</strong>`, 's'))?.[1];
+  assert.equal(header('NIFTY Spot'), '25,010.50');      // the quote, not the candle's 24,990.00
+  assert.equal(header('NIFTY Futures'), '25,000.00');
+  assert.equal(header('India VIX'), '13.25');           // no quote: the last candle
+  assert.match(root.innerHTML, /Basis <b class="negative">−?-?10\.50<\/b>/);
+});

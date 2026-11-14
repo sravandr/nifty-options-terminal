@@ -288,7 +288,9 @@ class SnapshotTests(unittest.TestCase):
             collector.history_sync_at = 0
             collector.history_sync_error = ""
             collector.wanted_symbols = lambda: {"NSE:TEST"}
-            collector.direction = lambda: {"available": False}
+            async def direction_async(now=None):      # the audit computes direction off the event loop
+                return {"available": False}
+            collector.direction_async = direction_async
             messages = []
 
             async def backfill(_symbol):

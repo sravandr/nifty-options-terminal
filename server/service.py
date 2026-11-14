@@ -373,13 +373,54 @@ class Collector:
     def structure(self):
         return (tuple(self.expiry_map), self.expiry, self.future_symbol)
 
-    def direction(self, spot_history=None, now=None):
+    # The direction score rescans months of 1-minute candles (about half a second). It is
+    # computed at most once per minute for unchanged candles, and from the feed and the API it
+    # runs in a worker thread (direction_async) so ticks are not held up on the event loop.
+    def _direction_inputs(self, spot_history, now):
         if not self.chain or not self.future_symbol:
-            return directional_meter([], [])
+            return [], [], ("empty",)
+        spot = spot_history if spot_history is not None else self.recent_candles(SPOT)
+        future = self.recent_candles(self.future_symbol, FUTURE_LOOKBACK_DAYS)
+        mark = lambda rows: (len(rows), rows[-1]["time"], rows[-1]["close"], rows[-1].get("volume")) if rows else (0,)
+        return spot, future, (now // 60, self.future_symbol, mark(spot), mark(future))
+
+    def direction(self, spot_history=None, now=None):
         now = int(now or time.time())
-        if spot_history is None:
-            spot_history = self.recent_candles(SPOT)
-        return directional_meter(spot_history, self.recent_candles(self.future_symbol, FUTURE_LOOKBACK_DAYS), now=now)
+        spot, future, key = self._direction_inputs(spot_history, now)
+        memo = getattr(self, "_direction_memo", None)
+        if memo and memo[0] == key:
+            return memo[1]
+        result = directional_meter(spot, future, now=now)
+        self._direction_memo = (key, result)
+        return result
+
+    async def direction_async(self, now=None):
+        """direction() with the calculation in a worker thread; inputs are snapshotted on the loop first."""
+        now = int(now or time.time())
+        spot, future, key = self._direction_inputs(None, now)
+        memo = getattr(self, "_direction_memo", None)
+        if memo and memo[0] == key:
+            return memo[1]
+        result = await asyncio.to_thread(directional_meter, list(spot), list(future), now=now)
+        self._direction_memo = (key, result)
+        return result
+
+    async def summary_async(self):
+        await self.direction_async()
+        return self.summary()
+
+    async def _analyse(self, now: int):
+        """Direction and setups for a completed minute, broadcast when ready."""
+        self.analysis_running = True
+        try:
+            direction = await self.direction_async(now)
+            self.setups = self.setup_snapshot(direction, now)
+            self.record_signals(self.setups)
+            await self.broadcast({"type": "analysis", "direction": direction, "setups": self.setups})
+        except Exception:
+            LOG.exception("analysis failed")
+        finally:
+            self.analysis_running = False
 
     # Setups -------------------------------------------------------------------
     # Evaluated once per completed minute from the in-memory candle cache (about 3 ms);
@@ -730,12 +771,9 @@ class Collector:
                 # already-saved minute comes back merged with it, not as a fragment.
                 complete[symbol] = self.store.put_candles(symbol, candles, "stream")
                 self._cache_store(symbol, complete[symbol])
-            if complete:
-                now = int(time.time())
-                direction = self.direction(None, now)
-                self.setups = self.setup_snapshot(direction, now)
-                self.record_signals(self.setups)
-                await self.broadcast({"type": "analysis", "direction": direction, "setups": self.setups})
+            if complete and not getattr(self, "analysis_running", False):
+                # Not awaited: quotes and closed candles go out now, the analysis follows when ready.
+                self.analysis_task = asyncio.create_task(self._analyse(int(time.time())))
             if self.changed_quotes or complete:
                 changed = self.changed_quotes
                 self.changed_quotes = {}
@@ -801,7 +839,8 @@ class Collector:
             raise RuntimeError("FYERS returned no active expiry")
         # A request without an expiry (the list was not known yet) returns the nearest one.
         label = requested or next(iter(mapping), None) or chosen or self.expiry
-        chain = normalize_chain(response, label, int(time.time()))
+        # Modelling a chain (gamma, GEX flip scan) takes about 0.3 s: keep it off the event loop.
+        chain = await asyncio.to_thread(normalize_chain, response, label, int(time.time()))
         if not chain_matches_expiry(chain, label):
             raise ValueError(f"FYERS returned another expiry's contracts for {label}; snapshot discarded")
         with contextlib.suppress(Exception):
@@ -810,7 +849,7 @@ class Collector:
         self.chain_fetched_at[chain["expiry"]] = time.time()
         if chain["expiry"] == self.expiry:
             self.chain = chain
-        self.store.put_chain(chain, response)
+        await asyncio.to_thread(self.store.put_chain, chain, response)
         self.store.put_meta("selected_expiry", self.expiry)
         if not self.future_symbol or self.store.meta("future_resolution_date") != datetime.now(IST).date().isoformat():
             try:
@@ -959,7 +998,8 @@ class Collector:
                     self.history_sync_at = int(time.time())
                     self.store.put_meta("history_sync_at", str(self.history_sync_at))
                     self.history_sync_error = ""
-                    await self.broadcast({"type": "analysis", "direction": self.direction(),
+                    self._direction_memo = None      # the audit may have rewritten earlier candles
+                    await self.broadcast({"type": "analysis", "direction": await self.direction_async(),
                                           "realizedVolatility20": realized_volatility_20(
                                               self.recent_candles(SPOT))})
             finally:
@@ -1040,7 +1080,7 @@ collector = Collector()
 
 
 async def state(request):
-    return json_response(collector.summary())
+    return json_response(await collector.summary_async())
 
 
 async def auth_start(request):
@@ -1222,7 +1262,7 @@ async def select_expiry(request):
     collector.store.put_meta("selected_expiry", expiry)
     if collector.fyers:
         await collector.fetch_chain()
-    return json_response(collector.summary())
+    return json_response(await collector.summary_async())
 
 
 async def watch_contract(request):
@@ -1384,7 +1424,7 @@ async def stream(request):
     ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
     collector.clients.add(ws)
-    await ws.send_str(safe_dumps({"type": "snapshot", "state": collector.summary()}))
+    await ws.send_str(safe_dumps({"type": "snapshot", "state": await collector.summary_async()}))
     try:
         async for message in ws:
             if message.type == WSMsgType.ERROR:
@@ -1419,8 +1459,9 @@ async def startup(app):
 async def shutdown(app):
     """Runs first on Ctrl+C. Browser live-update sockets never end on their own, and aiohttp
     waits for open handlers before exiting, so close them (and stop the loops) right away."""
-    for task in collector.tasks + collector.feed_tasks:
-        task.cancel()
+    for task in collector.tasks + collector.feed_tasks + [getattr(collector, "analysis_task", None)]:
+        if task is not None:
+            task.cancel()
     process = getattr(collector, "backtest_process", None)
     if process is not None and process.returncode is None:
         with contextlib.suppress(ProcessLookupError):

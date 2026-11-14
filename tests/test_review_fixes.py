@@ -528,5 +528,115 @@ class ChainValueTests(unittest.TestCase):
             normalize_chain(self.response(spot=None), "13 OCT 2026", 1_800_000_000)
 
 
+async def longest_pause(work, tick=.01):
+    """Run `work` while a heartbeat ticks on the event loop; return the longest gap between heartbeats."""
+    worst, running = 0.0, True
+
+    async def heartbeat():
+        nonlocal worst
+        last = time.perf_counter()
+        while running:
+            await asyncio.sleep(tick)
+            now = time.perf_counter()
+            worst = max(worst, now - last)
+            last = now
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0)          # let the heartbeat start before the work begins
+    try:
+        await work()
+    finally:
+        running = False
+        await beat
+    return worst
+
+
+class EventLoopTests(unittest.TestCase):
+    """Step 14: heavy calculations run off the event loop, so ticks and browser updates are not held up."""
+
+    def test_direction_score_does_not_block_the_loop_and_is_still_broadcast(self):
+        real = service.directional_meter
+
+        def slow(*args, **kwargs):
+            time.sleep(.4)
+            return real(*args, **kwargs)
+
+        async def run(store):
+            collector = flush_collector(store)
+            collector.chain, collector.future_symbol = {"expiry": "17 NOV 2026", "rows": [], "atm": 25000}, "FUT"
+            minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
+            with FakeClock(minute + 30.0) as clock:
+                collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 30, "vol_traded_today": 1000})
+                clock.now = minute + 61.0
+
+                async def work():
+                    task = asyncio.create_task(collector.flush_loop())
+                    await asyncio.sleep(1.2)
+                    task.cancel()
+                pause = await longest_pause(work)
+            self.assertLess(pause, .2, f"event loop paused {pause:.2f}s")
+            analysis = [message for message in collector.sent if message["type"] == "analysis"]
+            self.assertEqual(len(analysis), 1)
+            self.assertIn("direction", analysis[0])
+            self.assertIn("setups", analysis[0])
+
+        service.directional_meter = slow
+        try:
+            with TempStore() as store:
+                asyncio.run(run(store))
+        finally:
+            service.directional_meter = real
+
+    def test_chain_modelling_does_not_block_the_loop(self):
+        real = service.normalize_chain
+
+        def slow(*args, **kwargs):
+            time.sleep(.4)
+            return real(*args, **kwargs)
+
+        async def run(store):
+            collector = chain_collector(store)
+            collector.expiry_map = {e: str(i + 1) for i, e in enumerate(EXPIRIES)}
+            collector.expiry = "13 OCT 2026"
+
+            async def call(method, params):
+                return chain_response("13 OCT 2026")
+            collector.call = call
+            pause = await longest_pause(collector.fetch_chain)
+            self.assertLess(pause, .2, f"event loop paused {pause:.2f}s")
+            self.assertEqual(collector.chain["expiry"], "13 OCT 2026")
+            self.assertIsNotNone(store.latest_chain("13 OCT 2026"))
+
+        service.normalize_chain = slow
+        try:
+            with TempStore() as store:
+                asyncio.run(run(store))
+        finally:
+            service.normalize_chain = real
+
+    def test_direction_is_computed_once_per_minute_for_unchanged_candles(self):
+        real, calls = service.directional_meter, []
+
+        def counting(*args, **kwargs):
+            calls.append(kwargs.get("now"))
+            return real(*args, **kwargs)
+
+        service.directional_meter = counting
+        try:
+            collector = Collector.__new__(Collector)
+            collector.chain, collector.future_symbol = {"expiry": "17 NOV 2026", "rows": []}, "FUT"
+            candles = {"NSE:NIFTY50-INDEX": [{"time": 600, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 0}], "FUT": []}
+            collector.recent_candles = lambda symbol, days=93: candles[symbol]
+            first = collector.direction(None, 1_800_000_010)
+            self.assertIs(collector.direction(None, 1_800_000_050), first)        # same minute, same candles
+            self.assertEqual(len(calls), 1)
+            collector.direction(None, 1_800_000_070)                              # next minute
+            self.assertEqual(len(calls), 2)
+            candles["NSE:NIFTY50-INDEX"] = candles["NSE:NIFTY50-INDEX"] + [{"time": 660, "open": 1, "high": 1, "low": 1, "close": 2, "volume": 0}]
+            collector.direction(None, 1_800_000_075)                              # a new candle arrived
+            self.assertEqual(len(calls), 3)
+        finally:
+            service.directional_meter = real
+
+
 if __name__ == "__main__":
     unittest.main()

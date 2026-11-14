@@ -299,15 +299,17 @@ class CandleCacheTests(unittest.TestCase):
             now = int(time.time()) // 60 * 60
             store.put_candles(SPOT, [{"time": now - 120, "open": 1, "high": 2, "low": 1, "close": 2, "volume": 0}], "history")
             self.assertEqual(len(collector.recent_candles(SPOT)), 1)
-            collector._cache_merge_stream(SPOT, [{"time": now - 60, "open": 3, "high": 3, "low": 3, "close": 3, "volume": 0},
-                                                 {"time": now - 120, "open": 9, "high": 5, "low": 0.5, "close": 4, "volume": 0}])
+            # Stream minutes are merged once, by the store; the cache takes what was saved.
+            collector._cache_store(SPOT, store.put_candles(SPOT, [
+                {"time": now - 60, "open": 3, "high": 3, "low": 3, "close": 3, "volume": 0},
+                {"time": now - 120, "open": 9, "high": 5, "low": 0.5, "close": 4, "volume": 0}], "stream"))
             rows = collector.recent_candles(SPOT)
             self.assertEqual([(r["time"], r["open"], r["high"], r["low"], r["close"]) for r in rows],
                              [(now - 120, 1, 5, .5, 4), (now - 60, 3, 3, 3, 3)])
             store.put_candles(SPOT, [{"time": now - 180, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 0}], "history")
             self.assertEqual(len(collector.recent_candles(SPOT)), 2)  # cached until invalidated
             collector._cache_invalidate(SPOT)
-            self.assertEqual(len(collector.recent_candles(SPOT)), 2)  # store has 2 (stream rows were not persisted here)
+            self.assertEqual(len(collector.recent_candles(SPOT)), 3)  # reloaded from the store
 
 
 class ApiTests(unittest.TestCase):

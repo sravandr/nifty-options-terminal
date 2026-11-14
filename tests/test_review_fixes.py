@@ -221,5 +221,65 @@ class FinalCandleTests(unittest.TestCase):
             asyncio.run(run(store))
 
 
+class CandleMergeTests(unittest.TestCase):
+    """Step 6 (M6, L18): one merge rule; pieces of a split minute add their volume."""
+
+    def test_two_stream_pieces_of_one_minute_add_volume(self):
+        with TempStore() as store:
+            first = {"time": 600, "open": 100, "high": 101, "low": 99, "close": 100.5, "volume": 500}
+            late = {"time": 600, "open": 104, "high": 104, "low": 98, "close": 104, "volume": 200}
+            store.put_candles("A", [first], "stream")
+            merged = store.put_candles("A", [late], "stream")
+            expected = {"time": 600, "open": 100, "high": 104, "low": 98, "close": 104, "volume": 700}
+            self.assertEqual(merged, [expected])
+            self.assertEqual(store.candles("A"), [expected])
+
+    def test_stream_piece_never_changes_an_audited_candles_volume_or_open(self):
+        with TempStore() as store:
+            store.put_candles("A", [{"time": 600, "open": 100, "high": 105, "low": 95, "close": 102, "volume": 900}], "history")
+            merged = store.put_candles("A", [{"time": 600, "open": 101, "high": 106, "low": 101, "close": 101, "volume": 300}], "stream")
+            self.assertEqual(merged, [{"time": 600, "open": 100, "high": 106, "low": 95, "close": 101, "volume": 900}])
+            self.assertEqual(store.candle_source("A", 600), "history")
+
+    def test_late_tick_adds_volume_and_the_browser_gets_the_merged_candle(self):
+        async def run(store):
+            collector = flush_collector(store)
+            minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
+            with FakeClock(minute + 30.0) as clock:
+                collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 30, "vol_traded_today": 1000})
+                collector.tick({"symbol": "F", "ltp": 101.0, "last_traded_time": minute + 58, "vol_traded_today": 1500})
+                collector.tick({"symbol": "F", "ltp": 104.5, "last_traded_time": minute + 59, "vol_traded_today": 2400})
+                clock.now = minute + 60.2
+                await one_flush(collector)
+                collector.sent.clear()
+                # A tick for 10:00 arrives after that minute was saved.
+                collector.tick({"symbol": "F", "ltp": 104.0, "last_traded_time": minute + 59, "vol_traded_today": 2700})
+                clock.now = minute + 60.9
+                await one_flush(collector)
+            expected = {"time": minute, "open": 100.0, "high": 104.5, "low": 100.0, "close": 104.0, "volume": 1700.0}
+            self.assertEqual(store.candles("F"), [expected])
+            quotes = [message for message in collector.sent if message["type"] == "quotes"]
+            self.assertEqual([message["closed"]["F"] for message in quotes if message.get("closed")], [[expected]])
+            # The fragment itself is never offered as the forming candle.
+            self.assertTrue(all(not message["forming"].get("F") for message in quotes))
+            self.assertEqual(collector.recent_candles("F"), [expected])
+
+        with TempStore() as store:
+            asyncio.run(run(store))
+
+    def test_history_overlay_merges_a_pending_piece_into_the_saved_minute(self):
+        with TempStore() as store:
+            collector = Collector.__new__(Collector)
+            collector.store = store
+            saved = {"time": 600, "open": 100, "high": 104.5, "low": 100, "close": 104.5, "volume": 1400}
+            store.put_candles("F", [saved], "stream")
+            piece = {"time": 600, "open": 104, "high": 104, "low": 104, "close": 104, "volume": 300}
+            newer = {"time": 660, "open": 105, "high": 105, "low": 105, "close": 105, "volume": 10}
+            collector.pending_candles = {("F", 600): piece, ("F", 660): newer, ("G", 600): piece}
+            bars = collector.overlay_pending("F", store.candles("F"))
+            self.assertEqual(bars, [{"time": 600, "open": 100, "high": 104.5, "low": 100, "close": 104, "volume": 1700}, newer])
+            self.assertEqual(store.candles("F"), [saved])     # the overlay itself saves nothing
+
+
 if __name__ == "__main__":
     unittest.main()

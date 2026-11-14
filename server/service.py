@@ -30,7 +30,7 @@ from analytics import _lite, directional_meter, intraday_context, normalize_chai
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
 from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
-from store import Store, session_bounds
+from store import CANDLE_FIELDS, Store, merge_candle, session_bounds
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
 
 
@@ -282,20 +282,34 @@ class Collector:
             entry["from"] = start - 86400
         return rows[bisect.bisect_left(rows, start, key=lambda row: row["time"]):]
 
-    def _cache_merge_stream(self, symbol: str, candles: list[dict]):
+    def _cache_store(self, symbol: str, candles: list[dict]):
+        """Put candles as saved by Store.put_candles into the cache (no merging here)."""
         entry = self.__dict__.get("_candle_cache", {}).get(symbol)
         if entry is None:
             return
         rows = entry["rows"]
         for candle in sorted(candles, key=lambda item: item["time"]):
-            index = bisect.bisect_left(rows, candle["time"], key=lambda row: row["time"])
+            row = {key: candle.get(key, 0) for key in CANDLE_FIELDS}
+            index = bisect.bisect_left(rows, candle["time"], key=lambda item: item["time"])
             if index < len(rows) and rows[index]["time"] == candle["time"]:
-                row = rows[index]  # Same merge rule as Store.put_candles(source="stream").
-                row.update(high=max(row["high"], candle["high"]), low=min(row["low"], candle["low"]),
-                           close=candle["close"], volume=max(row["volume"] or 0, candle.get("volume") or 0))
+                rows[index] = row
             else:
-                rows.insert(index, {key: candle.get(key, 0) for key in
-                                    ("time", "open", "high", "low", "close", "volume")})
+                rows.insert(index, row)
+
+    def overlay_pending(self, symbol: str, bars: list[dict], start: int = 0, end: int | None = None) -> list[dict]:
+        """Saved candles with this symbol's unsaved minutes folded in by the shared merge rule."""
+        pieces = sorted((candle for (name, _), candle in self.pending_candles.items()
+                         if name == symbol and candle["time"] >= start and (end is None or candle["time"] < end)),
+                        key=lambda item: item["time"])
+        if not pieces:
+            return bars
+        merged = {bar["time"]: bar for bar in bars}
+        for piece in pieces:
+            saved = merged.get(piece["time"])
+            if saved is not None:
+                saved = {**saved, "source": self.store.candle_source(symbol, piece["time"])}
+            merged[piece["time"]] = merge_candle(saved, piece)
+        return [merged[moment] for moment in sorted(merged)]
 
     def _cache_invalidate(self, symbol: str):
         self.__dict__.get("_candle_cache", {}).pop(symbol, None)
@@ -685,8 +699,10 @@ class Collector:
                     complete.setdefault(symbol, []).append(candle)
                     del self.pending_candles[(symbol, minute)]
             for symbol, candles in complete.items():
-                self.store.put_candles(symbol, candles, "stream")
-                self._cache_merge_stream(symbol, candles)
+                # What was saved is what the cache and the browser get: a late piece of an
+                # already-saved minute comes back merged with it, not as a fragment.
+                complete[symbol] = self.store.put_candles(symbol, candles, "stream")
+                self._cache_store(symbol, complete[symbol])
             if complete:
                 now = int(time.time())
                 direction = self.direction(None, now)
@@ -696,8 +712,10 @@ class Collector:
             if self.changed_quotes or complete:
                 changed = self.changed_quotes
                 self.changed_quotes = {}
+                # Only the current minute is "forming". An older pending piece is a late fragment
+                # of a saved minute; it reaches the browser merged, through "closed", on the next flush.
                 forming = {symbol: self.pending_candles.get((symbol, quote["time"] - quote["time"] % 60))
-                           for symbol, quote in changed.items()}
+                           if quote["time"] >= cutoff else None for symbol, quote in changed.items()}
                 message = {"type": "quotes", "quotes": changed, "forming": forming, "lastTick": self.last_tick}
                 # A finished minute is no longer pending, so "forming" cannot carry its last ticks.
                 # Send the final candle itself; the browser replaces the one it was building.
@@ -1054,10 +1072,7 @@ async def history(request):
     else:
         stored = await asyncio.to_thread(collector.store.candles, symbol, start)
     bars = [bar for bar in stored if is_market_candle_time(int(bar["time"]))]
-    pending = [c for (s, _), c in collector.pending_candles.items() if s == symbol and c["time"] >= start]
-    merged = {c["time"]: c for c in bars}
-    merged.update({c["time"]: c for c in pending})
-    return json_response({"symbol": symbol, "candles": list(dict(sorted(merged.items())).values()),
+    return json_response({"symbol": symbol, "candles": collector.overlay_pending(symbol, bars, start),
                           "since": since or None,
                           "historyComplete": collector.store.meta(f"history_deep_audit:{symbol}") is not None,
                           "asOf": int(time.time())})
@@ -1148,13 +1163,8 @@ async def tape(request):
         entry["last"] = fresh[-1][0]
     symbols = tape_symbols(chain)
     candles = await asyncio.to_thread(collector.store.candles_between, symbols, start, end + 60)
-    for (symbol, minute), candle in list(collector.pending_candles.items()):
-        if symbol in candles and start <= minute < end:
-            bars = candles[symbol]
-            if bars and bars[-1]["time"] == minute:
-                bars[-1] = candle
-            elif not bars or bars[-1]["time"] < minute:
-                bars.append(candle)
+    for symbol in candles:
+        candles[symbol] = collector.overlay_pending(symbol, candles[symbol], start, end)
     payload = await asyncio.to_thread(build_tape, chain, candles, entry["series"], start,
                                       int(time.time()), minutes, spot_symbol=SPOT)
     payload.update(date=latest_day, past=False, dates=dates)

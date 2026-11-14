@@ -38,6 +38,27 @@ def session_bounds(observed_at: int) -> tuple[int, int]:
     return start, end
 
 
+CANDLE_FIELDS = ("time", "open", "high", "low", "close", "volume")
+
+
+def merge_candle(saved: dict | None, piece: dict) -> dict:
+    """Fold one in-flight (stream) piece into the candle already held for that minute.
+
+    This is the only merge rule: storage, the in-memory cache, /api/history and the tape all
+    use it. A piece widens the high and low and moves the close; it never replaces the open.
+    Pieces of a minute that arrived separately (a late tick, a restart) add their volume. A
+    candle audited from FYERS history (saved["source"] == "history") keeps its own volume.
+    """
+    volume = piece.get("volume") or 0
+    if saved is None:
+        return {"time": piece["time"], "open": piece["open"], "high": piece["high"], "low": piece["low"],
+                "close": piece["close"], "volume": volume}
+    held = saved.get("volume") or 0
+    return {"time": saved["time"], "open": saved["open"], "high": max(saved["high"], piece["high"]),
+            "low": min(saved["low"], piece["low"]), "close": piece["close"],
+            "volume": max(held, volume) if saved.get("source") == "history" else held + volume}
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,26 +125,40 @@ class Store:
         self._local = threading.local()
 
     # Candles -----------------------------------------------------------------
-    def put_candles(self, symbol: str, candles: list[dict], source: str):
-        rows = [(symbol, c["time"], c["open"], c["high"], c["low"],
-                 c["close"], c.get("volume", 0) or 0, source) for c in candles]
-        if not rows:
-            return
+    def put_candles(self, symbol: str, candles: list[dict], source: str) -> list[dict]:
+        """Save candles and return them as now stored (stream pieces come back merged)."""
+        if not candles:
+            return []
         if source == "history":
             # Audited FYERS history is authoritative for a completed minute.
-            sql = """INSERT INTO candles VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(symbol,time) DO UPDATE SET open=excluded.open,
-                high=excluded.high,low=excluded.low,close=excluded.close,
-                volume=excluded.volume,source=excluded.source"""
-        else:
-            # A stream minute only widens an existing bar. It never replaces the open,
-            # never lowers volume and never relabels an audited history row.
-            sql = """INSERT INTO candles VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(symbol,time) DO UPDATE SET
-                high=MAX(candles.high,excluded.high),low=MIN(candles.low,excluded.low),
-                close=excluded.close,volume=MAX(candles.volume,excluded.volume)"""
+            rows = [(symbol, c["time"], c["open"], c["high"], c["low"],
+                     c["close"], c.get("volume", 0) or 0, source) for c in candles]
+            with self.connect() as db:
+                db.executemany("""INSERT INTO candles VALUES (?,?,?,?,?,?,?,?)
+                    ON CONFLICT(symbol,time) DO UPDATE SET open=excluded.open,
+                    high=excluded.high,low=excluded.low,close=excluded.close,
+                    volume=excluded.volume,source=excluded.source""", rows)
+            return [{key: (c.get(key, 0) or 0) if key == "volume" else c[key] for key in CANDLE_FIELDS} for c in candles]
+        # A stream piece is folded into the minute already saved (see merge_candle). It never
+        # relabels an audited history row.
+        merged = []
         with self.connect() as db:
-            db.executemany(sql, rows)
+            for piece in sorted(candles, key=lambda item: item["time"]):
+                row = db.execute("SELECT time,open,high,low,close,volume,source FROM candles WHERE symbol=? AND time=?",
+                                 (symbol, piece["time"])).fetchone()
+                saved = dict(zip((*CANDLE_FIELDS, "source"), row)) if row else None
+                candle = merge_candle(saved, piece)
+                db.execute("""INSERT INTO candles VALUES (?,?,?,?,?,?,?,?)
+                    ON CONFLICT(symbol,time) DO UPDATE SET high=excluded.high,low=excluded.low,
+                    close=excluded.close,volume=excluded.volume""",
+                           (symbol, *(candle[key] for key in CANDLE_FIELDS), source))
+                merged.append(candle)
+        return merged
+
+    def candle_source(self, symbol: str, time: int):
+        with self.connect() as db:
+            row = db.execute("SELECT source FROM candles WHERE symbol=? AND time=?", (symbol, time)).fetchone()
+        return row[0] if row else None
 
     def candles(self, symbol: str, start: int = 0):
         with self.connect() as db:

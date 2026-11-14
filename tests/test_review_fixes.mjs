@@ -29,3 +29,53 @@ test('a closed minute from the collector replaces the forming candle the chart w
   assert.deepEqual([bars.at(-2).close, bars.at(-1).close], [104.5, 104.8]);
   assert.equal(candles('future', 'E1', 'CE', 25050, '5m').at(-1).high, 105);
 });
+
+// Step 3 (H3) ------------------------------------------------------------------
+test('after the feed reconnects, every loaded series refetches its recent candles, on screen or not', async () => {
+  const chain = liveState();
+  const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1', 'E2'], quotes: {}, futureSymbol: 'F', trends: {} };
+  const old = Math.floor(Date.now() / 1000) - 3600;
+  const bars = [{ time: old, open: 1, high: 2, low: 1, close: 2, volume: 5 }];
+  setLiveHistory('spot', 'E1', 'CE', 25050, 'NSE:NIFTY50-INDEX', bars, true);
+  setLiveHistory('option', 'E1', 'PE', 25000, 'S25000PE', bars, true);   // viewed earlier, not on screen now
+  const root = { innerHTML: '', addEventListener() {} }, requested = [];
+  globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root,
+    querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+  globalThis.window = { innerWidth: 1920, addEventListener() {} };
+  globalThis.location = { hash: '#/gex', protocol: 'http:', host: '127.0.0.1:4174' };
+  globalThis.fetch = async url => {
+    const text = String(url);
+    if (text.startsWith('/api/history')) {
+      const query = new URLSearchParams(text.split('?')[1]); requested.push(query);
+      const symbol = query.get('kind') === 'option' ? `S${query.get('strike')}${query.get('side')}` : query.get('kind') === 'spot' ? 'NSE:NIFTY50-INDEX' : 'F';
+      return { ok: true, json: async () => ({ symbol, candles: bars, since: Number(query.get('since')) || null, historyComplete: true }) };
+    }
+    return text === '/api/state' ? { ok: true, json: async () => feed } : { ok: false, status: 503, text: async () => '' };
+  };
+  const sockets = [];
+  globalThis.WebSocket = class { constructor() { sockets.push(this); this.readyState = 1; } };
+  const realTimeout = globalThis.setTimeout;
+  await import('../dist/app.js?reconnect-test');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sockets.length, 1);
+  sockets[0].onmessage({ data: JSON.stringify({ type: 'snapshot', state: feed }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requested.length, 0, 'a first connection has nothing to repair');
+  // The connection drops and comes back.
+  globalThis.setTimeout = (fn, ms) => ms === 3000 ? realTimeout(fn, 0) : realTimeout(fn, ms);
+  try {
+    sockets[0].readyState = 3; sockets[0].onclose();
+    await new Promise(resolve => realTimeout(resolve, 20));
+  } finally { globalThis.setTimeout = realTimeout; }
+  assert.equal(sockets.length, 2);
+  sockets[1].onmessage({ data: JSON.stringify({ type: 'snapshot', state: feed }) });
+  await new Promise(resolve => setImmediate(resolve));
+  const kinds = requested.map(query => `${query.get('kind')}${query.get('kind') === 'option' ? `|${query.get('side')}|${query.get('strike')}` : ''}`).sort();
+  assert.deepEqual(kinds, ['future', 'option|PE|25000', 'spot']);   // 'future' was loaded by the test above
+  assert.ok(requested.every(query => Number(query.get('since')) > 0));
+  // A history audit for a symbol that is loaded but not on screen is refetched too.
+  requested.length = 0;
+  sockets[1].onmessage({ data: JSON.stringify({ type: 'history', symbol: 'S25000PE', from: old - 600 }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requested.map(query => `${query.get('side')}|${query.get('strike')}|${query.get('since')}`), [`PE|25000|${old - 600}`]);
+});

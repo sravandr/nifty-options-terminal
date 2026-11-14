@@ -230,6 +230,11 @@ export function mergeLiveHistory(kind,expiry,side,strike,symbol,bars,since,histo
   touch(record,Math.min(old[first]?.time??Infinity,tail[first]?.time??Infinity));
   return true;
 }
+/** Every series with loaded candles, whether or not a chart is showing it. */
+export function loadedSeries(){
+  return [...liveBars].map(([id,record])=>{const [kind,expiry,side,strike]=id.split('|');
+    return {kind,expiry,side,strike:Number(strike)||null,symbol:record.symbol,last:record.bars.at(-1)?.time??null}});
+}
 export const lastLiveCandleTime=(kind,expiry,side,strike)=>liveBars.get(key(kind,expiry,side,strike))?.bars.at(-1)?.time??null;
 export const hasLiveCandles=(kind,expiry,side,strike)=>liveBars.has(key(kind,expiry,side,strike));
 export const liveHistoryComplete=(kind,expiry,side,strike)=>liveBars.get(key(kind,expiry,side,strike))?.historyComplete===true;

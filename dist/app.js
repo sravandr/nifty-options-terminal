@@ -1,4 +1,4 @@
-import { EXPIRIES, TIMEFRAMES, SPOT, FUTURE, ATM, AS_OF, fmt, short, optionQuote, optionChain, candles, gexSnapshot, displayGexProfile, compactGexProfile, analysisSnapshot, dataMode, marketStatus, trimGexProfile, chainTrend, setLiveState, updateLiveChain, updateLiveQuotes, setLiveHistory, mergeLiveHistory, lastLiveCandleTime, hasLiveCandles, liveHistoryComplete } from './data.js';
+import { EXPIRIES, TIMEFRAMES, SPOT, FUTURE, ATM, AS_OF, fmt, short, optionQuote, optionChain, candles, gexSnapshot, displayGexProfile, compactGexProfile, analysisSnapshot, dataMode, marketStatus, trimGexProfile, chainTrend, setLiveState, updateLiveChain, updateLiveQuotes, setLiveHistory, mergeLiveHistory, loadedSeries, lastLiveCandleTime, hasLiveCandles, liveHistoryComplete } from './data.js';
 import { renderBreadthWidget } from './breadth.js';
 import { gammaCurveChart, gexSessionChart } from './gex-charts.js';
 import { buildUp, buildUpTag } from './build-up.js';
@@ -570,6 +570,15 @@ async function loadHistory(kind,expiry,side,strike,force=false,since=null){
     }
   }catch(error){console.warn('History load:',error)}finally{historyPending.delete(key)}
 }
+// Refetch recent candles for every loaded series, not only the charts on screen: a series viewed
+// earlier keeps receiving live bars and would otherwise never get audited or missed minutes.
+function refreshLoadedHistory(since,symbol=null){
+  for(const series of loadedSeries()){
+    if(symbol&&series.symbol!==symbol)continue;
+    if(series.kind==='option')loadHistory('option',series.expiry,series.side,series.strike,true,since);
+    else loadHistory(series.kind,state.expiry,'CE',ATM,true,since);
+  }
+}
 function ensureVisibleHistory(){
   if(!marketStatus()?.chain)return;
   document.querySelectorAll('.candle-canvas').forEach(canvas=>{const d=canvas.dataset;if(d.kind==='option')watchContract(d.expiry,d.side,Number(d.strike));loadHistory(d.kind,d.expiry,d.side||'CE',Number(d.strike)||ATM)});
@@ -677,7 +686,7 @@ function refreshChainUi(expiries){
   const draft=route==='/option-chain'?state.draft['/option-chain'].expiry:route==='/gex'?state.draft['/gex'].expiry:route==='/analytics'?state.draft['/analytics'].expiry:null;
   if(draft&&(expiries.has(draft)||route==='/gex'&&state.draft['/gex'].scope==='all'))render();
 }
-let feedSocket=null;
+let feedSocket=null,feedLostAt=null;
 function connectFeed(){
   if(feedSocket&&feedSocket.readyState<=1)return;
   feedSocket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/stream`);
@@ -692,6 +701,8 @@ function connectFeed(){
       state.pinned=state.pinned.filter(item=>EXPIRIES.includes(item.split('|')[0]));
       trackGexSnapshot(state.expiry);
       render();
+      // Back after a dropped connection: minutes sent meanwhile were missed, so reload from just before the drop.
+      if(feedLostAt!==null){const since=feedLostAt-600;feedLostAt=null;refreshLoadedHistory(since)}
     }else if(message.type==='chain'){
       const selected=updateLiveChain(message.expiry,message.chain,message.trend);
       if(selected)trackGexSnapshot(message.expiry);
@@ -710,12 +721,10 @@ function connectFeed(){
         // Replace only the direction block: the panel keeps its scroll position and open evidence.
         const old=document.querySelector('.qa-direction');if(old&&getRoute()==='/'){old.outerHTML=renderDirection({evidenceOpen:!!old.querySelector('.factor-details')?.open});refreshContractQuality()}}
     }else if(message.type==='history'){
-      document.querySelectorAll('.candle-canvas').forEach(canvas=>{const d=canvas.dataset;
-        const symbol=d.kind==='spot'?'NSE:NIFTY50-INDEX':d.kind==='vix'?'NSE:INDIAVIX-INDEX':d.kind==='future'?marketStatus()?.futureSymbol:marketStatus()?.chains?.[d.expiry]?.rows?.find(row=>row.strike===Number(d.strike))?.[d.side.toLowerCase()]?.symbol;
-        if(symbol===message.symbol)loadHistory(d.kind,d.expiry,d.side||'CE',Number(d.strike)||ATM,true,message.from)});
+      refreshLoadedHistory(message.from,message.symbol);
     }
   };
-  feedSocket.onclose=()=>{const current=marketStatus();if(current){setLiveState({...current,mode:'offline',activity:{history:false,chain:false}});render()}setTimeout(connectFeed,3000)};
+  feedSocket.onclose=()=>{feedLostAt??=Math.floor(Date.now()/1000);const current=marketStatus();if(current){setLiveState({...current,mode:'offline',activity:{history:false,chain:false}});render()}setTimeout(connectFeed,3000)};
 }
 async function bootLive(){
   try{const response=await fetch('/api/state');if(!response.ok)return;

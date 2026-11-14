@@ -693,13 +693,17 @@ class Collector:
                 self.setups = self.setup_snapshot(direction, now)
                 self.record_signals(self.setups)
                 await self.broadcast({"type": "analysis", "direction": direction, "setups": self.setups})
-            if self.changed_quotes:
+            if self.changed_quotes or complete:
                 changed = self.changed_quotes
                 self.changed_quotes = {}
                 forming = {symbol: self.pending_candles.get((symbol, quote["time"] - quote["time"] % 60))
                            for symbol, quote in changed.items()}
-                await self.broadcast({"type": "quotes", "quotes": changed,
-                                      "forming": forming, "lastTick": self.last_tick})
+                message = {"type": "quotes", "quotes": changed, "forming": forming, "lastTick": self.last_tick}
+                # A finished minute is no longer pending, so "forming" cannot carry its last ticks.
+                # Send the final candle itself; the browser replaces the one it was building.
+                if complete:
+                    message["closed"] = complete
+                await self.broadcast(message)
 
     async def broadcast(self, message: dict):
         if self.clients:

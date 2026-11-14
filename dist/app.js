@@ -698,7 +698,7 @@ function connectFeed(){
       scheduleChainUi(message.expiry);
     }else if(message.type==='quotes'){
       // Status badges change through 'status' messages; quotes only touch prices and charts.
-      updateLiveQuotes(message.quotes,message.forming,message.lastTick);refreshLiveUi(message.quotes);checkLevelAlerts();
+      updateLiveQuotes(message.quotes,message.forming,message.lastTick,message.closed);refreshLiveUi(message.quotes);checkLevelAlerts();
     }else if(message.type==='status'){
       const current=marketStatus();if(current){setLiveState({...current,mode:message.mode,market:message.market,error:message.error,lastTick:message.lastTick,activity:message.activity||current.activity});refreshStatusUi()}
     }else if(message.type==='activity'){

@@ -140,5 +140,86 @@ class ChainLabelTests(unittest.TestCase):
         self.assertIsNone(service.symbol_expiry("NSE:TEST25000CE"))
 
 
+def flush_collector(store):
+    collector = Collector.__new__(Collector)
+    collector.store, collector.quotes, collector.changed_quotes, collector.pending_candles = store, {}, {}, {}
+    collector.last_tick, collector.last_status_poll, collector.last_status_notice = 0, time.monotonic(), None
+    collector.app_id = collector.secret = collector.token = "x"
+    collector.socket_online, collector.socket, collector.market, collector.error = True, object(), "open", ""
+    collector.history_audit_running = collector.chain_refreshing = False
+    collector.history_sync_at, collector.history_sync_error = 0, ""
+    collector.chain, collector.future_symbol, collector.clients = None, "", set()
+    collector.subscribed = set()
+    collector.refresh_subscriptions = lambda: None
+    collector.sent = []
+
+    async def broadcast(message):
+        collector.sent.append(json.loads(safe_dumps(message)))
+    collector.broadcast = broadcast
+    return collector
+
+
+async def one_flush(collector):
+    task = asyncio.create_task(collector.flush_loop())
+    await asyncio.sleep(.62)
+    task.cancel()
+
+
+class FakeClock:
+    """Replaces service.time.time for the duration of a test."""
+    def __init__(self, now):
+        self.now = now
+
+    def __enter__(self):
+        self.real = service.time.time
+        service.time.time = lambda: self.now
+        return self
+
+    def __exit__(self, *_):
+        service.time.time = self.real
+
+
+class FinalCandleTests(unittest.TestCase):
+    """Step 2 (H2): the browser receives each minute's final candle, including its last ticks."""
+
+    def test_ticks_in_the_last_half_second_reach_the_browser(self):
+        async def run(store):
+            collector = flush_collector(store)
+            minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
+            with FakeClock(minute + 30.0) as clock:
+                collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 30, "vol_traded_today": 1000})
+                collector.tick({"symbol": "F", "ltp": 101.0, "last_traded_time": minute + 58, "vol_traded_today": 1500})
+                clock.now = minute + 59.4
+                await one_flush(collector)
+                collector.tick({"symbol": "F", "ltp": 104.5, "last_traded_time": minute + 59, "vol_traded_today": 2400})
+                clock.now = minute + 60.2
+                await one_flush(collector)
+            stored = store.candles("F")[0]
+            self.assertEqual((stored["high"], stored["close"], stored["volume"]), (104.5, 104.5, 1400))
+            closed = [bar for message in collector.sent if message["type"] == "quotes"
+                      for bar in (message.get("closed") or {}).get("F", [])]
+            self.assertEqual(len(closed), 1)
+            self.assertEqual({key: closed[0][key] for key in ("time", "open", "high", "low", "close", "volume")}, stored)
+
+        with TempStore() as store:
+            asyncio.run(run(store))
+
+    def test_a_minute_that_closes_without_new_quotes_is_still_sent(self):
+        async def run(store):
+            collector = flush_collector(store)
+            minute = int(datetime(2026, 11, 13, 10, 0, tzinfo=IST).timestamp())
+            with FakeClock(minute + 30.0) as clock:
+                collector.tick({"symbol": "F", "ltp": 100.0, "last_traded_time": minute + 30, "vol_traded_today": 1000})
+                await one_flush(collector)
+                collector.sent.clear()
+                clock.now = minute + 75.0
+                await one_flush(collector)
+            closed = [message["closed"] for message in collector.sent if message["type"] == "quotes" and message.get("closed")]
+            self.assertEqual([list(item) for item in closed], [["F"]])
+
+        with TempStore() as store:
+            asyncio.run(run(store))
+
+
 if __name__ == "__main__":
     unittest.main()

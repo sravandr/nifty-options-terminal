@@ -187,22 +187,25 @@ export function updateLiveChain(expiry,chain,trend){
   }
   return false;
 }
-export function updateLiveQuotes(quotes,forming,lastTick){
+function applyLiveBar(symbol,bar){
+  if(!bar)return;
+  for(const record of liveBars.values())if(record.symbol===symbol){
+    const bars=record.bars,last=bars.at(-1);
+    if(!last||bar.time>last.time)bars.push(bar);
+    else if(bar.time===last.time)bars[bars.length-1]=bar;
+    else{const i=firstAtOrAfter(bars,bar.time);if(bars[i]?.time===bar.time)bars[i]=bar;else bars.splice(i,0,bar)}
+    touch(record,bar.time);
+  }
+}
+/** `closed` holds each finished minute's final candle; it is applied before the forming candles. */
+export function updateLiveQuotes(quotes,forming,lastTick,closed){
   if(!feed)return;
   Object.assign(feed.quotes,quotes);
   feed.lastTick=lastTick;
   SPOT=feed.quotes['NSE:NIFTY50-INDEX']?.ltp||SPOT;
   FUTURE=feed.quotes[feed.futureSymbol]?.ltp??FUTURE;
-  for(const [symbol,bar] of Object.entries(forming||{})){
-    if(!bar)continue;
-    for(const record of liveBars.values())if(record.symbol===symbol){
-      const bars=record.bars,last=bars.at(-1);
-      if(!last||bar.time>last.time)bars.push(bar);
-      else if(bar.time===last.time)bars[bars.length-1]=bar;
-      else{const i=firstAtOrAfter(bars,bar.time);if(bars[i]?.time===bar.time)bars[i]=bar;else bars.splice(i,0,bar)}
-      touch(record,bar.time);
-    }
-  }
+  for(const [symbol,bars] of Object.entries(closed||{}))for(const bar of bars||[])applyLiveBar(symbol,bar);
+  for(const [symbol,bar] of Object.entries(forming||{}))applyLiveBar(symbol,bar);
 }
 export function setLiveHistory(kind,expiry,side,strike,symbol,bars,historyComplete=false){
   const id=key(kind,expiry,side,strike),record=liveBars.get(id),previous=record?.bars||[];

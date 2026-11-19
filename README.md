@@ -48,6 +48,8 @@ The percentage beside each chart's price, and the Watchlist change column, is th
 
 The market socket subscribes to spot, VIX, the current NIFTY future, near-ATM CE/PE contracts and every viewed or pinned contract in a live expiry. Watched contracts from expired series are removed once every live expiry's chain has loaded. If your FYERS plan limits socket symbols, set `TERMINAL_SOCKET_LIMIT` (for example `50`); core symbols then take priority and the most recently viewed contracts fill the remaining slots.
 
+Each socket connection is subscribed once, in a single request, with four extra strikes beyond the ATM ±10 band. A live connection is never edited: when a contract outside it is needed (a large ATM move or a newly viewed strike) the collector opens a fresh connection and closes the old one, at most once every 15 seconds. The FYERS SDK socket is a process-wide singleton whose unsubscribe does not reach FYERS after per-symbol subscribes; editing subscriptions, or two connections behind it (for example after a double login), made it label one contract's ticks with another's symbol. As a safety net, if two different contracts ever report the same day volume, trade time and price, the collector drops contract ticks, rebuilds the connection and re-audits the affected minutes from FYERS history.
+
 ## Session analytics, OI build-up and alerts
 
 OI PCR uses FYERS' whole-expiry `callOi`/`putOi` totals (falling back to the fetched ±50 strikes). The market strip falls back to the chain's futures price (`fp`) for futures and basis when the live futures quote is unavailable. Option-chain LTPs are dimmed as stale when a contract has not traded today or its last trade is outside the current bid/ask. FYERS publishes one IV per strike for CE and PE.

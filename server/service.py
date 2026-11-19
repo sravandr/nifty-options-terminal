@@ -73,6 +73,17 @@ NEAR_EXPIRY_COUNT = 3
 FAR_EXPIRY_INTERVAL = 900
 # Optional ceiling for the market socket. 0 subscribes every active watch.
 SOCKET_SYMBOL_LIMIT = int(os.environ.get("TERMINAL_SOCKET_LIMIT", "0") or 0)
+# Market socket hygiene. FyersDataSocket is a process-wide singleton that keeps one topic-id ->
+# symbol table. Two live connections behind it (a second login, an SDK auto-reconnect racing
+# ours) or subscription changes on a live connection make it label one contract's ticks with
+# another contract's symbol. So every connection is a fresh object opened here, subscribed once
+# in a single request, and replaced (never edited) when new contracts are needed.
+SOCKET_MARGIN_STRIKES = 4      # extra strikes beyond ±BROAD_STRIKES so ATM drift needs no rebuild
+SOCKET_REBUILD_GAP = 15        # seconds between rebuilds; doubles while ticks stay mislabelled
+SOCKET_REBUILD_MAX_GAP = 300
+SOCKET_RECONNECT_DELAYS = (3, 5, 10, 20, 30, 60)
+SOCKET_SILENCE_LIMIT = 45      # seconds without any tick in an open session before reconnecting
+CROSSED_TICK_MIN_VOLUME = 1000 # two contracts reporting the same day volume, trade time and price
 
 
 QUOTE_FIELDS = (("avg_trade_price", "vwap"), ("tot_buy_qty", "buyQty"), ("tot_sell_qty", "sellQty"),
@@ -203,6 +214,12 @@ def _finite(value):
     return value
 
 
+def _close_socket(sock):
+    """Close one FYERS data connection (blocking: it joins the SDK's threads)."""
+    with contextlib.suppress(Exception):
+        sock.close_connection()
+
+
 def safe_dumps(value) -> str:
     """Strict JSON: a NaN or infinity anywhere becomes null instead of breaking the browser's parser."""
     try:
@@ -228,6 +245,8 @@ class Collector:
         self.fyers = None
         self.socket = None
         self.socket_online = False
+        self.socket_id = 0             # callbacks from any older connection are ignored
+        self.feed_lock = asyncio.Lock()
         self.loop = None
         self.tasks: list[asyncio.Task] = []
         self.feed_tasks: list[asyncio.Task] = []
@@ -551,6 +570,15 @@ class Collector:
         await self.start_feed()
 
     async def start_feed(self):
+        # Two logins in quick succession (a double-clicked FYERS callback) must not run two feed
+        # start-ups side by side: that is how two data connections ended up behind one socket.
+        lock = self.__dict__.get("feed_lock")
+        if lock is None:
+            lock = self.feed_lock = asyncio.Lock()
+        async with lock:
+            await self._start_feed()
+
+    async def _start_feed(self):
         self.generation += 1
         generation = self.generation
         # A re-login must not leave the previous generation's loops calling FYERS
@@ -558,10 +586,13 @@ class Collector:
         for task in self.feed_tasks:
             task.cancel()
         self.feed_tasks = []
-        if self.socket:
-            with contextlib.suppress(Exception):
-                self.socket.close_connection()
+        old = self.socket
+        self.socket_id = getattr(self, "socket_id", 0) + 1     # silence the old connection now
+        self.socket = None
         self.socket_online = False
+        self.subscribed = set()
+        if old is not None:
+            await asyncio.to_thread(_close_socket, old)
         if self.store.meta("future_resolution_date") != datetime.now(IST).date().isoformat():
             self.future_symbol = ""
         # Refresh the chain and futures contract before the socket and history
@@ -576,28 +607,85 @@ class Collector:
         finally:
             self.chain_refreshing = False
             await self.announce_activity()
-        self.socket = data_ws.FyersDataSocket(
-            access_token=f"{self.app_id}:{self.token}", write_to_file=False,
-            litemode=False, reconnect=True, log_path=str(LOCAL),
-            on_connect=lambda: self.loop.call_soon_threadsafe(self.socket_opened),
-            on_message=lambda message: self.loop.call_soon_threadsafe(self.tick, message),
-            on_error=lambda error: self.loop.call_soon_threadsafe(self.socket_error, error),
-            on_close=lambda message: self.loop.call_soon_threadsafe(self.socket_closed))
-        threading.Thread(target=self.socket.connect, daemon=True, name="fyers-data-socket").start()
+        self._open_socket()
         self.feed_tasks = [asyncio.create_task(self.chain_loop(generation)),
                            asyncio.create_task(self.market_loop(generation)),
                            asyncio.create_task(self.history_audit_loop(generation)),
                            asyncio.create_task(self.breadth_loop(generation))]
         self.history_wakeup.set()
 
+    # Market socket lifecycle --------------------------------------------------
+    def _open_socket(self):
+        """Open a brand-new FYERS data connection; any previous one is already silenced.
+
+        FyersDataSocket is a singleton: constructing it again re-initialises the live object, so
+        the class slot is cleared first and every connection gets its own object and topic table.
+        The SDK's own reconnect is off; socket_closed and the silence watchdog reconnect here, so a
+        connection never comes back with a half-reset table or alongside a second one.
+        """
+        self.socket_id = getattr(self, "socket_id", 0) + 1
+        sid, loop = self.socket_id, self.loop
+
+        def relay(handler):
+            def send(*args):
+                with contextlib.suppress(RuntimeError):     # event loop already closed (shutdown)
+                    loop.call_soon_threadsafe(self._socket_event, sid, handler, *args)
+            return send
+
+        data_ws.FyersDataSocket._instance = None
+        sock = data_ws.FyersDataSocket(
+            access_token=f"{self.app_id}:{self.token}", write_to_file=False,
+            litemode=False, reconnect=False, log_path=str(LOCAL),
+            on_connect=relay(self.socket_opened), on_message=relay(self.tick),
+            on_error=relay(self.socket_error), on_close=relay(self.socket_closed))
+        self.socket = sock
+        self.socket_online = False
+        self.subscribed = set()
+        self.feed_suspect = False
+        self.socket_opened_at = _monotonic()
+        threading.Thread(target=sock.connect, daemon=True, name=f"fyers-data-socket-{sid}").start()
+
+    def _socket_event(self, sid: int, handler, *args):
+        # A connection that has been replaced keeps delivering for a moment; drop all of it.
+        if sid == getattr(self, "socket_id", 0):
+            handler(*args)
+
+    def restart_socket(self, reason: str, force: bool = False):
+        """Replace the market connection with a fresh one (rate limited unless `force`)."""
+        if not getattr(self, "fyers", None) or getattr(self, "loop", None) is None:
+            return
+        now = _monotonic()
+        pending = getattr(self, "socket_restart_pending", None)
+        wait = getattr(self, "socket_restart_at", -1e9) + getattr(self, "socket_restart_gap", SOCKET_REBUILD_GAP) - now
+        if wait > 0 and not force:
+            if pending is None:
+                self.socket_restart_pending = self.loop.call_later(wait, self._pending_restart, reason)
+            return
+        if pending is not None:
+            pending.cancel()
+        self.socket_restart_pending = None
+        self.socket_restart_at = now
+        LOG.warning("rebuilding market socket: %s", reason)
+        old = self.socket
+        self._open_socket()
+        if old is not None:
+            # close_connection joins the SDK's threads (up to ~10 s); never on the event loop.
+            threading.Thread(target=_close_socket, args=(old,), daemon=True, name="fyers-socket-close").start()
+
+    def _pending_restart(self, reason: str):
+        self.socket_restart_pending = None
+        self.restart_socket(reason)
+
     def socket_opened(self):
         LOG.info("market socket connect callback; refreshing subscriptions")
         self.socket_online = True
-        self.subscribed.clear()
+        self.socket_reconnects = 0
+        self.subscribed = set()
         # Volume traded while disconnected must not land in the first minute after reconnecting;
         # the history audit fills those minutes with FYERS' own volume.
         for state in self.__dict__.get("tick_state", {}).values():
             state["volume"] = None
+        self.__dict__.get("tick_prints", {}).clear()
         self.refresh_subscriptions()
         self.history_wakeup.set()
 
@@ -617,9 +705,31 @@ class Collector:
         LOG.warning(self.error)
         self.socket_online = False
 
-    def socket_closed(self):
+    def socket_closed(self, message=None):
         LOG.warning("market socket closed")
         self.socket_online = False
+        if not getattr(self, "fyers", None) or getattr(self, "loop", None) is None:
+            return
+        attempt = getattr(self, "socket_reconnects", 0)
+        self.socket_reconnects = attempt + 1
+        delay = SOCKET_RECONNECT_DELAYS[min(attempt, len(SOCKET_RECONNECT_DELAYS) - 1)]
+        self.loop.call_later(delay, self._reconnect, self.socket_id)
+
+    def _reconnect(self, sid: int):
+        if sid == getattr(self, "socket_id", 0) and not self.socket_online:
+            self.restart_socket("connection closed", force=True)
+
+    def socket_watchdog(self):
+        """Reconnect a connection that went silent during the session (it may never report closing)."""
+        if not getattr(self, "fyers", None) or not getattr(self, "socket", None) or self.market != "open":
+            return
+        if not is_session_time(int(time.time())):
+            return
+        received = getattr(self, "last_tick_received", None)
+        quiet_since = max(received or 0.0, getattr(self, "socket_opened_at", 0.0))
+        if _monotonic() - quiet_since > SOCKET_SILENCE_LIMIT:
+            self.restart_socket(f"no ticks for {SOCKET_SILENCE_LIMIT}s", force=True)
+            self.socket_opened_at = _monotonic()     # wait a full window before the next attempt
 
     def wanted_symbols(self):
         active = {leg["symbol"] for expiry, chain in self.chains.items()
@@ -658,23 +768,102 @@ class Collector:
             self.watched = set(kept)
             self.store.put_meta("watched_symbols", json.dumps(kept))
 
+    def subscription_target(self, wanted: set[str]) -> set[str]:
+        """What a fresh connection subscribes: the wanted set plus SOCKET_MARGIN_STRIKES more strikes
+        each side, so the ATM can drift that far before the connection must be replaced."""
+        target = set(wanted)
+        chain = getattr(self, "chain", None)
+        if chain and chain.get("expiry") in getattr(self, "expiry_map", {}):
+            for row in strikes_around(chain, BROAD_STRIKES + SOCKET_MARGIN_STRIKES):
+                if SOCKET_SYMBOL_LIMIT and len(target) >= SOCKET_SYMBOL_LIMIT:
+                    break
+                target.update(s for s in (row["ce"].get("symbol"), row["pe"].get("symbol")) if s)
+        return target
+
     def refresh_subscriptions(self):
         if not self.socket_online or not self.socket:
             return
         wanted = self.wanted_symbols()
-        remove, add = self.subscribed - wanted, wanted - self.subscribed
-        if remove or add:
-            LOG.info("market socket subscriptions: add=%d remove=%d target=%d",
-                     len(add), len(remove), len(wanted))
-            self.last_subscription_change = (tuple(add), tuple(remove))
-        # One symbol per request: if FYERS rejects one symbol, the rest of the change still applies.
-        for symbol in sorted(remove):
+        if not self.subscribed:
+            # A fresh connection: everything in ONE request (the SDK remembers only the latest
+            # request's symbols, and its unsubscribe works only for those).
+            target = self.subscription_target(wanted)
+            self.subscribed = target
+            self.last_subscription_change = (tuple(sorted(target)), ())
+            LOG.info("market socket subscriptions: %d symbols in one request", len(target))
+            self._socket_subscribe(self.socket, sorted(target))
+            return
+        # Contracts no longer wanted simply keep streaming until the next fresh connection; the
+        # SDK cannot unsubscribe them reliably. New contracts are never added to a live connection
+        # (FYERS then mislabels ticks between contracts): the connection is replaced instead.
+        missing = wanted - self.subscribed
+        if missing:
+            self.restart_socket(f"{len(missing)} new contract(s) {sorted(missing)[:4]}")
+
+    def _socket_subscribe(self, sock, symbols: list[str]):
+        def send():
             with contextlib.suppress(Exception):
-                self.socket.unsubscribe(symbols=[symbol], data_type="SymbolUpdate")
-        for symbol in sorted(add):
-            with contextlib.suppress(Exception):
-                self.socket.subscribe(symbols=[symbol], data_type="SymbolUpdate")
-        self.subscribed = wanted
+                sock.subscribe(symbols=symbols, data_type="SymbolUpdate")
+        loop = getattr(self, "loop", None)
+        if loop is not None and loop.is_running():
+            # The SDK's subscribe makes a blocking HTTP call and sleeps 0.5 s: keep it off the event loop.
+            threading.Thread(target=send, daemon=True, name="fyers-subscribe").start()
+        else:
+            send()
+
+    def _crossed_tick(self, symbol: str, message: dict, price: float, traded) -> str | None:
+        """The other contract whose last update this one exactly repeats, if any.
+
+        Two different contracts never report the same day volume, trade time and price together;
+        when they do, the socket is labelling ticks with the wrong symbol.
+        """
+        if symbol in (SPOT, VIX) or traded is None:
+            return None
+        try:
+            volume = float(message.get("vol_traded_today") or 0)
+        except (TypeError, ValueError):
+            return None
+        if volume < CROSSED_TICK_MIN_VOLUME:
+            return None
+        prints = self.__dict__.setdefault("tick_prints", {})
+        key = (volume, traded, price)
+        other = prints.get(key)
+        if len(prints) > 50_000:
+            prints.clear()
+        prints[key] = symbol
+        return other if other and other != symbol else None
+
+    def feed_crossed(self, symbol: str, other: str):
+        """Ticks are being labelled with the wrong contract: stop using them and reconnect."""
+        if not getattr(self, "feed_suspect", False):
+            LOG.error("market socket is mixing contracts (%s repeats %s); rebuilding the connection",
+                      symbol, other)
+        self.feed_suspect = True
+        # Forming minutes may already hold the other contract's prices; the audit refills them.
+        for key in [key for key in self.pending_candles if key[0] not in (SPOT, VIX)]:
+            del self.pending_candles[key]
+        gap = getattr(self, "socket_restart_gap", SOCKET_REBUILD_GAP)
+        if _monotonic() - getattr(self, "socket_restart_at", -1e9) < 2 * gap + 30:
+            # It came back right after a rebuild: back off rather than reconnect in a loop.
+            self.socket_restart_gap = min(SOCKET_REBUILD_MAX_GAP, gap * 2)
+        self.restart_socket(f"{symbol} repeated {other}'s tick")
+        self.schedule_repair()
+
+    def schedule_repair(self):
+        """Re-audit the streamed contracts once the current minute has closed on FYERS' side."""
+        loop = getattr(self, "loop", None)
+        if loop is None or getattr(self, "repair_pending", False):
+            return
+        self.repair_pending = True
+
+        def repair():
+            self.repair_pending = False
+            for symbol in self.subscribed | self.wanted_symbols():
+                if symbol not in (SPOT, VIX):
+                    self.last_history_fetch.pop(symbol, None)
+            self.history_wakeup.set()
+
+        loop.call_later(75, repair)
 
     def tick(self, message: dict):
         if not isinstance(message, dict):
@@ -697,6 +886,12 @@ class Collector:
             self.socket_online = True
             LOG.info("market socket data resumed; refreshing subscriptions")
             self.refresh_subscriptions()
+        other = self._crossed_tick(symbol, message, price, traded)
+        if other:
+            self.feed_crossed(symbol, other)
+            return
+        if getattr(self, "feed_suspect", False) and symbol not in (SPOT, VIX):
+            return      # until the replacement connection opens, contract ticks cannot be trusted
         quote = {"symbol": symbol, "ltp": price, "bid": message.get("bid_price"),
                  "ask": message.get("ask_price"), "time": timestamp}
         # Full-mode option/futures updates also carry order flow and day statistics.
@@ -751,6 +946,7 @@ class Collector:
             await asyncio.sleep(.5)
             if time.monotonic() - self.last_status_poll >= 5:
                 self.last_status_poll = time.monotonic()
+                self.socket_watchdog()
                 notice = (self.status_mode(), self.market, self.error,
                           self.history_audit_running, self.chain_refreshing)
                 if notice != self.last_status_notice:

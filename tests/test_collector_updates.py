@@ -3,6 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -479,12 +480,100 @@ class SocketErrorTests(unittest.TestCase):
         collector.socket_error("Connection to remote host was lost.")
         self.assertFalse(collector.socket_online)
 
-    def test_subscriptions_are_sent_one_symbol_at_a_time(self):
+    def test_a_fresh_connection_subscribes_everything_in_one_request(self):
         collector, calls = self._collector()
-        collector.subscribed = {"OLD"}
         collector.wanted_symbols = lambda: {"A", "B"}
         collector.refresh_subscriptions()
-        self.assertEqual(calls, [("unsub", ("OLD",)), ("sub", ("A",)), ("sub", ("B",))])
+        self.assertEqual(calls, [("sub", ("A", "B"))])
+        self.assertEqual(collector.subscribed, {"A", "B"})
+
+    def test_a_live_connection_is_replaced_not_edited(self):
+        # Adding (or removing) contracts on a live FYERS connection mislabels ticks between
+        # contracts, and the SDK's unsubscribe never reaches FYERS. New contracts mean a new
+        # connection; contracts no longer wanted simply keep streaming.
+        collector, calls = self._collector()
+        restarts = []
+        collector.restart_socket = lambda reason, force=False: restarts.append(reason)
+        collector.subscribed = {"OLD", "A"}
+        collector.wanted_symbols = lambda: {"A"}
+        collector.refresh_subscriptions()
+        self.assertEqual((calls, restarts), ([], []))
+        collector.wanted_symbols = lambda: {"A", "B"}
+        collector.refresh_subscriptions()
+        self.assertEqual(calls, [])
+        self.assertEqual(len(restarts), 1)
+        self.assertIn("'B'", restarts[0])
+
+    def test_a_fresh_connection_adds_a_margin_of_strikes(self):
+        collector, calls = self._collector()
+        rows = [{"strike": 25000 + i * 50, "ce": {"symbol": f"C{i}"}, "pe": {"symbol": f"P{i}"}}
+                for i in range(41)]
+        collector.chain = {"expiry": "E", "atm": 26000, "rows": rows}
+        collector.expiry_map = {"E": "1"}
+        collector.wanted_symbols = lambda: {"C20", "P20"}
+        collector.refresh_subscriptions()
+        sent = set(calls[0][1])
+        # ATM row 20 and BROAD_STRIKES + SOCKET_MARGIN_STRIKES (10 + 4) strikes each side.
+        self.assertEqual(sent, {f"{side}{i}" for side in "CP" for i in range(6, 35)})
+
+    def test_ticks_from_a_replaced_connection_are_ignored(self):
+        collector, _ = self._collector()
+        collector.socket_id = 2
+        seen = []
+        collector._socket_event(1, seen.append, "old")
+        collector._socket_event(2, seen.append, "new")
+        self.assertEqual(seen, ["new"])
+
+    def test_every_connection_is_a_new_sdk_object(self):
+        import asyncio
+        from fyers_apiv3.FyersWebsocket import data_ws
+        collector, _ = self._collector()
+        collector.app_id, collector.token, collector.socket_id = "APP", "TOKEN", 0
+        collector.loop = asyncio.new_event_loop()
+        try:
+            with patch("service.threading.Thread"):        # never open a real FYERS connection
+                collector._open_socket()
+                first, first_id = collector.socket, collector.socket_id
+                collector._open_socket()
+            self.assertIsNot(collector.socket, first)       # the SDK class is a singleton
+            self.assertEqual(collector.socket_id, first_id + 1)
+            self.assertFalse(collector.socket_online)
+            self.assertEqual(collector.subscribed, set())
+        finally:
+            collector.loop.close()
+            data_ws.FyersDataSocket._instance = None
+
+    def test_a_tick_repeating_another_contract_stops_the_stream_and_reconnects(self):
+        collector, _ = self._collector()
+        collector.socket_online = True
+        restarts, repairs = [], []
+        collector.restart_socket = lambda reason, force=False: restarts.append(reason)
+        collector.schedule_repair = lambda: repairs.append(1)
+        now = int(time.time()) - 5
+        base = {"last_traded_time": now, "vol_traded_today": 34_680_945, "ltp": 235.2}
+        with patch("service.is_market_candle_time", return_value=True):
+            collector.tick({"symbol": "NSE:X25150CE", **base})
+            collector.tick({"symbol": "NSE:X25150CE", **base})          # the same contract again is fine
+            self.assertEqual(restarts, [])
+            collector.tick({"symbol": "NSE:X25250CE", **base})          # another contract, identical tick
+            self.assertEqual(len(restarts), 1)
+            self.assertEqual(repairs, [1])
+            self.assertNotIn("NSE:X25250CE", collector.quotes)
+            self.assertFalse(any(key[0] != SPOT for key in collector.pending_candles))
+            # Until the replacement connection opens, contract ticks are dropped; the index is not.
+            collector.tick({"symbol": "NSE:X25300CE", "last_traded_time": now, "vol_traded_today": 5_000, "ltp": 201})
+            collector.tick({"symbol": SPOT, "last_traded_time": now, "ltp": 25300})
+            self.assertNotIn("NSE:X25300CE", collector.quotes)
+            self.assertIn(SPOT, collector.quotes)
+
+    def test_small_matching_volumes_are_not_treated_as_crossed(self):
+        collector, _ = self._collector()
+        collector.restart_socket = lambda reason, force=False: self.fail("no rebuild expected")
+        now = int(time.time()) - 5
+        with patch("service.is_market_candle_time", return_value=True):
+            collector.tick({"symbol": "A", "last_traded_time": now, "vol_traded_today": 65, "ltp": .05})
+            collector.tick({"symbol": "B", "last_traded_time": now, "vol_traded_today": 65, "ltp": .05})
+        self.assertIn("B", collector.quotes)
 
     def test_arriving_data_restores_an_offline_feed(self):
         collector, calls = self._collector()

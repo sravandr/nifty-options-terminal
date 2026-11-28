@@ -38,11 +38,11 @@ test('CE and PE chart headers show the selected strike build-up tag and update w
   const page = fakePage('#/', feed, { querySelectorAll: selector => selector === '.chart-build-up' ? Object.values(spans) : [] });
   await import('../dist/app.js?build-up-header-test');
   await settle();
-  const header = side => page.root.innerHTML.match(new RegExp(`aria-label="25,050 ${side} chart">.*?class="chart-price">.*?</strong>`, 's'))?.[0] || '';
-  // The tag sits immediately before the header price.
-  assert.match(header('CE'), /<div class="chart-price"><span class="chart-build-up" data-side="CE">\s*<small class="build-up sb"[^>]*>SB<\/small><\/span><strong>/);
-  assert.match(header('PE'), /<div class="chart-price"><span class="chart-build-up" data-side="PE">\s*<small class="build-up sc"[^>]*>SC<\/small><\/span><strong>/);
-  assert.equal((header('CE').match(/chart-build-up/g) || []).length, 1);
+  const header = side => page.root.innerHTML.match(new RegExp(`aria-label="25,050 ${side} chart">.*?</div></div>`, 's'))?.[0] || '';
+  // The tag sits beside the strike label in the title, not in the price area: the % change writer owns that area.
+  assert.match(header('CE'), /<strong>25,050 CE<\/strong><span class="chart-build-up" data-side="CE">\s*<small class="build-up sb"[^>]*>SB<\/small><\/span>/);
+  assert.match(header('PE'), /<strong>25,050 PE<\/strong><span class="chart-build-up" data-side="PE">\s*<small class="build-up sc"[^>]*>SC<\/small><\/span>/);
+  assert.doesNotMatch(page.root.innerHTML, /class="chart-price"><span class="chart-build-up"/);
   assert.match(header('CE'), /title="Short build-up: [^"]*premium −5\.50, OI \+4\.0L/);
   // The next 3-minute chain snapshot turns the CE into a long build-up and leaves the PE with no premium change.
   const next = makeChain({ 25050: [2, 1e5, null, -3e5] }, at(11, 3));
@@ -50,13 +50,6 @@ test('CE and PE chart headers show the selected strike build-up tag and update w
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.match(spans.CE.innerHTML, />LB<\/small>/);
   assert.equal(spans.PE.innerHTML, '');
-});
-
-test('the header tag is not hidden by the option chart rule that hides price-area spans', async () => {
-  const { readFileSync } = await import('node:fs');
-  const css = readFileSync(new URL('../dist/styles.css', import.meta.url), 'utf8');
-  assert.match(css, /\.option-chart \.chart-price span\{display:none\}/);              // still hides the % change
-  assert.match(css, /\.option-chart \.chart-price \.chart-build-up\{display:inline-flex/); // more specific: shows the tag
 });
 
 // 2. Net gamma through the session ------------------------------------------------

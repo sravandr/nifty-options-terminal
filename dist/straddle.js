@@ -9,6 +9,9 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '
 const GAP = 5 * 60;
 const COLORS = { straddle: '#77b8e7', vwap: '#e6b766', buyers: '#26b99a', sellers: '#e17178' };
 
+/** Number of times the ATM strike changed through the session. */
+export const atmChanges = points => (points || []).slice(1).filter((point, index) => point.atm !== points[index].atm).length;
+
 /** Straddle and VWAP lines on a session time axis; the space between them is shaded by who it favours. */
 export function straddleChart(points, { width = 760, height = 240, sessionStart = null, sessionEnd = null } = {}) {
   const rows = (points || []).filter(point => finite(point.time) && finite(point.straddle)).sort((a, b) => a.time - b.time);
@@ -63,14 +66,12 @@ export function straddleChart(points, { width = 760, height = 240, sessionStart 
     const time = start + (end - start) * index / 6;
     return `<text x="${x(time).toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="var(--muted)" font-size="9">${clock(time)}</text>`;
   }).join('');
-  const switches = rows.slice(1).map((point, index) => point.atm !== rows[index].atm
-    ? `<circle cx="${x(point.time).toFixed(2)}" cy="${y(point.straddle).toFixed(2)}" r="2.6" fill="var(--surface)" stroke="${COLORS.straddle}" stroke-width="1.4"><title>ATM ${fmt(rows[index].atm, 0)} → ${fmt(point.atm, 0)} at ${clock(point.time)}</title></circle>` : '').join('');
   const lines = segments.map(segment => {
     const vwap = line(segment, 'vwap');
     return `${vwap ? `<path class="straddle-vwap" d="${vwap}" fill="none" stroke="${COLORS.vwap}" stroke-width="1.8" stroke-dasharray="5 3"/>` : ''}` +
       `<path class="straddle-line" d="${line(segment, 'straddle')}" fill="none" stroke="${COLORS.straddle}" stroke-width="2.2" stroke-linejoin="round"/>`;
   }).join('');
-  return `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Rolling ATM straddle and its VWAP through the session" font-family="Segoe UI, Arial, sans-serif">${grid}${zones.join('')}${lines}${switches}${axis}</svg>`;
+  return `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Rolling ATM straddle and its VWAP through the session" font-family="Segoe UI, Arial, sans-serif">${grid}${zones.join('')}${lines}${axis}</svg>`;
 }
 
 /** The Analytics card. cached: {data, loading, error} from /api/straddle. */
@@ -86,5 +87,5 @@ export function renderStraddleCard(cached, { live = true, width = 760 } = {}) {
     : latest.side === 'below' ? ['sellers', `Below VWAP since ${clock(latest.since)} · premiums decaying, favours sellers`] : ['', 'At VWAP'];
   const kpis = `<div class="straddle-kpis"><span>Straddle <b>${fmt(latest.straddle)}</b></span><span>VWAP <b>${finite(latest.vwap) ? fmt(latest.vwap) : '—'}</b></span><span>ATM <b>${fmt(latest.atm, 0)}</b></span><span>Since ${clock(first.time)} <b class="${change > 0 ? 'positive' : change < 0 ? 'negative' : ''}">${change > 0 ? '+' : change < 0 ? '−' : ''}${fmt(Math.abs(change))}</b></span><span class="straddle-verdict ${verdict[0]}" title="${escapeHtml(data.method)}">${verdict[1]}</span></div>`;
   const chart = straddleChart(data.points, { width, sessionStart: data.sessionStart, sessionEnd: data.sessionEnd });
-  return wrap(`${kpis}<div class="analytics-chart">${chart}</div><p class="panel-note">${escapeHtml(data.method)} Circles mark where the ATM strike changed; the straddle jumps there by the difference between strikes. As of ${clock(latest.time)} IST.</p>`);
+  return wrap(`${kpis}<div class="analytics-chart">${chart}</div><p class="panel-note">${escapeHtml(data.method)} The ATM strike changed ${atmChanges(data.points)} time${atmChanges(data.points) === 1 ? '' : 's'} this session; at each change the straddle can step by the difference between the two strikes' straddles. As of ${clock(latest.time)} IST.</p>`);
 }

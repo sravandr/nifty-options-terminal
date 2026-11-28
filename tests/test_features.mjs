@@ -95,14 +95,15 @@ const straddlePoints = () => [
   { time: at(9, 17), atm: 25100, straddle: 170, vwap: 180, volume: 40 },
   { time: at(9, 30), atm: 25100, straddle: 168, vwap: 176, volume: 40 },   // 13-minute gap before this
 ];
-test('straddle chart draws straddle and VWAP, shades buyer and seller runs, marks ATM changes', async () => {
+test('straddle chart draws straddle and VWAP, shades buyer and seller runs, counts ATM changes', async () => {
   const { straddleChart } = await import('../dist/straddle.js');
   const svg = straddleChart(straddlePoints(), { sessionStart: at(9, 15), sessionEnd: at(15, 40), width: 600, height: 220 });
   assert.equal((svg.match(/class="straddle-line"/g) || []).length, 2);           // split at the gap
   assert.equal((svg.match(/class="straddle-vwap"/g) || []).length, 2);
   assert.match(svg, /class="straddle-zone buyers"/);
   assert.match(svg, /class="straddle-zone sellers"/);
-  assert.match(svg, /<title>ATM 25,050 → 25,100 at 09:17<\/title>/);
+  const { atmChanges } = await import('../dist/straddle.js');
+  assert.equal(atmChanges(straddlePoints()), 1);
   assert.equal(straddleChart([], {}), '');
 });
 
@@ -116,6 +117,7 @@ test('straddle card states where the straddle is against VWAP and what that favo
   assert.match(html, /VWAP <b>176\.00<\/b>/);
   assert.match(html, /class="straddle-verdict sellers"[^>]*>Below VWAP since 09:17 · premiums decaying, favours sellers</);
   assert.match(html, /ATM <b>25,100<\/b>/);
+  assert.match(html, /The ATM strike changed 1 time this session/);
   assert.match(renderStraddleCard({ data: { ...data, latest: { ...data.latest, side: 'above' } } }, { live: true }), /favours buyers/);
   assert.match(renderStraddleCard(null, { live: false }), /Available with FYERS data/);
   assert.match(renderStraddleCard({ loading: true }, { live: true }), /Loading/);

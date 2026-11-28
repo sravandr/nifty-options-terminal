@@ -100,7 +100,9 @@ export function netGammaChart(points, {width = 900, height = 220, sessionStart =
     const area = `${line} L${x(segment.at(-1).time).toFixed(2)} ${zero.toFixed(2)} L${x(segment[0].time).toFixed(2)} ${zero.toFixed(2)} Z`;
     return `<path d="${area}" fill="#26b99a" fill-opacity=".28" clip-path="url(#${id}-above)"/>` +
       `<path d="${area}" fill="#e17178" fill-opacity=".28" clip-path="url(#${id}-below)"/>` +
-      `<path class="net-gamma-line" d="${line}" fill="none" stroke="var(--text)" stroke-opacity=".75" stroke-width="1.8" stroke-linejoin="round"/>`;
+      // The line itself turns red where net gamma is below zero.
+      `<path class="net-gamma-line positive" d="${line}" fill="none" stroke="#26b99a" stroke-width="2" stroke-linejoin="round" clip-path="url(#${id}-above)"/>` +
+      `<path class="net-gamma-line negative" d="${line}" fill="none" stroke="#e17178" stroke-width="2" stroke-linejoin="round" clip-path="url(#${id}-below)"/>`;
   }).join('');
   const clips = `<defs><clipPath id="${id}-above"><rect x="0" y="0" width="${width}" height="${zero.toFixed(2)}"/></clipPath>` +
     `<clipPath id="${id}-below"><rect x="0" y="${zero.toFixed(2)}" width="${width}" height="${(height - zero).toFixed(2)}"/></clipPath></defs>`;

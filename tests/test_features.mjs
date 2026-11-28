@@ -49,3 +49,41 @@ test('CE and PE chart headers show the selected strike build-up tag and update w
   assert.match(spans.CE.innerHTML, />LB<\/small>/);
   assert.equal(spans.PE.innerHTML, '');
 });
+
+// 2. Net gamma through the session ------------------------------------------------
+test('net gamma chart is scaled to net alone, green above zero and red below, with gaps left open', async () => {
+  const { netGammaChart } = await import('../dist/gex-charts.js');
+  const point = (time, netGex) => ({ time, netGex, callGex: 5e9, putGex: -5e9 });
+  const points = [point(at(9, 18), 4e7), point(at(9, 21), 1e7), point(at(9, 24), -2e7), point(at(9, 27), -3e7),
+    point(at(10, 30), 2e7), point(at(10, 33), 3e7)];                       // 63-minute gap before 10:30
+  const chart = netGammaChart(points, { sessionStart: at(9, 15), sessionEnd: at(15, 40), width: 600, height: 200 });
+  assert.match(chart.svg, /<clipPath id="[^"]+-above">/);
+  assert.match(chart.svg, /fill="#26b99a"/);
+  assert.match(chart.svg, /fill="#e17178"/);
+  assert.equal((chart.svg.match(/class="net-gamma-line"/g) || []).length, 2);   // two segments across the gap
+  // Axis labels follow net values (tens of crores of rupees), not the billions of call/put GEX.
+  const labels = [...chart.svg.matchAll(/text-anchor="end"[^>]*>([^<]+)</g)].map(match => match[1]);
+  assert.ok(labels.some(label => /Cr$/.test(label)));
+  assert.ok(labels.every(label => !/[0-9]{3},[0-9]{3}Cr/.test(label)), labels.join(' | '));
+  assert.deepEqual(chart.latest, { time: at(10, 33), value: 3e7 });
+  assert.equal(netGammaChart([], {}).svg, '');
+});
+
+test('GEX page shows the net gamma panel from the saved session', async () => {
+  const chain = makeChain({});
+  chain.gex = { levels: [{ label: 'CALL WALL', value: 25100, tone: 'call' }, { label: 'SPOT', value: 25040, tone: 'spot' }, { label: 'PUT WALL', value: 25000, tone: 'put' }],
+    profile: [25000, 25050, 25100].map((strike, i) => ({ strike, call: 10 + i, put: -12, net: i - 2 })), curve: [], method: 'test' };
+  const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1'], quotes: {}, futureSymbol: 'F', trends: {} };
+  setLiveState(feed);
+  const points = [{ time: at(9, 18), netGex: -2e7, callGex: 5e9, putGex: -5e9, callWall: 25100, putWall: 25000, spot: 25040, flip: 25060 },
+    { time: at(9, 21), netGex: 1e7, callGex: 5e9, putGex: -5e9, callWall: 25100, putWall: 25000, spot: 25070, flip: 25060 }];
+  const page = fakePage('#/gex', feed, { fetch: async url => String(url) === '/api/state' ? { ok: true, json: async () => feed }
+    : String(url).startsWith('/api/gex-session') ? { ok: true, json: async () => ({ expiry: 'E1', points, observedAt: chain.observedAt, sessionStart: at(9, 15), sessionEnd: at(15, 40) }) }
+    : { ok: false, status: 503, text: async () => '' } });
+  await import('../dist/app.js?net-gamma-page-test');
+  await settle(); await settle();
+  assert.match(page.root.innerHTML, /<h2>Net gamma through the session<\/h2>/);
+  assert.match(page.root.innerHTML, /Latest <b class="positive">\+1\.00Cr<\/b> at 09:21/);
+  const order = ['Walls, spot and flip through the session', 'Net gamma through the session', 'Gamma exposure through the session'].map(title => page.root.innerHTML.indexOf(title));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+});

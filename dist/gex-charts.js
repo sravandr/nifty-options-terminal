@@ -1,3 +1,5 @@
+import { compactAmount } from './data.js';
+
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const price = value => new Intl.NumberFormat('en-IN', {maximumFractionDigits: 1}).format(value);
 const compact = value => new Intl.NumberFormat('en-IN', {notation: 'compact', maximumFractionDigits: 1}).format(value);
@@ -53,6 +55,59 @@ export function gexSessionChart(points, keys, {exposure = false, width = 900, he
       `<circle cx="${path[0][0]}" cy="${path[0][1]}" r="3" fill="${colors[key]}"/>`).join('');
   }).join('');
   return `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${exposure ? 'Session gamma exposure' : 'Session GEX levels'} chart" font-family="Segoe UI, Arial, sans-serif">${grids}${zero}${lines}${times}</svg>`;
+}
+
+let netGammaId = 0;
+const GAP = 12 * 60;
+/**
+ * Net GEX through the session on its own scale: the area above zero in green (modeled positive
+ * gamma), below zero in red (negative gamma). Gaps over 12 minutes between snapshots stay open.
+ * Returns {svg, latest: {time, value}}.
+ */
+export function netGammaChart(points, {width = 900, height = 220, sessionStart = null, sessionEnd = null} = {}) {
+  const rows = (points || []).filter(row => finite(row.time) && finite(row.netGex)).sort((a, b) => a.time - b.time);
+  if (!rows.length) return {svg: '', latest: null};
+  const left = 70, right = 20, top = 15, bottom = 36;
+  const values = rows.map(row => row.netGex);
+  const low = Math.min(0, ...values), high = Math.max(0, ...values);
+  const padding = (high - low || Math.abs(high) || 1) * .1, min = low - padding, max = high + padding;
+  const start = finite(sessionStart) ? sessionStart : rows[0].time;
+  const end = finite(sessionEnd) && sessionEnd > start ? sessionEnd : rows.at(-1).time;
+  const x = timestamp => left + (timestamp - start) / (end - start || 1) * (width - left - right);
+  const y = value => top + (max - value) / (max - min) * (height - top - bottom);
+  const zero = y(0), id = `net-gamma-${++netGammaId}`;
+  const segments = [];
+  for (const row of rows) {
+    const previous = segments.at(-1)?.at(-1);
+    if (!previous || row.time - previous.time > GAP) segments.push([]);
+    segments.at(-1).push(row);
+  }
+  const grids = Array.from({length: 5}, (_, index) => {
+    const value = min + (max - min) * index / 4, ordinate = y(value).toFixed(1);
+    return `<line x1="${left}" x2="${width - right}" y1="${ordinate}" y2="${ordinate}" stroke="var(--line)"/>` +
+      `<text x="${left - 8}" y="${(+ordinate + 3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="9">${compactAmount(value)}</text>`;
+  }).join('');
+  const times = Array.from({length: 7}, (_, index) => {
+    const timestamp = start + (end - start) * index / 6;
+    return `<text x="${x(timestamp).toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="var(--muted)" font-size="9">${time(timestamp)}</text>`;
+  }).join('');
+  const shapes = segments.map(segment => {
+    const line = segment.map((row, index) => `${index ? 'L' : 'M'}${x(row.time).toFixed(2)} ${y(row.netGex).toFixed(2)}`).join(' ');
+    if (segment.length === 1) {
+      const row = segment[0];
+      return `<circle cx="${x(row.time).toFixed(2)}" cy="${y(row.netGex).toFixed(2)}" r="3" fill="${row.netGex >= 0 ? '#26b99a' : '#e17178'}"/>`;
+    }
+    const area = `${line} L${x(segment.at(-1).time).toFixed(2)} ${zero.toFixed(2)} L${x(segment[0].time).toFixed(2)} ${zero.toFixed(2)} Z`;
+    return `<path d="${area}" fill="#26b99a" fill-opacity=".28" clip-path="url(#${id}-above)"/>` +
+      `<path d="${area}" fill="#e17178" fill-opacity=".28" clip-path="url(#${id}-below)"/>` +
+      `<path class="net-gamma-line" d="${line}" fill="none" stroke="var(--text)" stroke-opacity=".75" stroke-width="1.8" stroke-linejoin="round"/>`;
+  }).join('');
+  const clips = `<defs><clipPath id="${id}-above"><rect x="0" y="0" width="${width}" height="${zero.toFixed(2)}"/></clipPath>` +
+    `<clipPath id="${id}-below"><rect x="0" y="${zero.toFixed(2)}" width="${width}" height="${(height - zero).toFixed(2)}"/></clipPath></defs>`;
+  const axis = `<line x1="${left}" x2="${width - right}" y1="${zero.toFixed(1)}" y2="${zero.toFixed(1)}" stroke="var(--line-strong)" stroke-dasharray="4 4"/>`;
+  const last = rows.at(-1);
+  return {svg: `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Net gamma exposure through the session" font-family="Segoe UI, Arial, sans-serif">${clips}${grids}${shapes}${axis}${times}</svg>`,
+    latest: {time: last.time, value: last.netGex}};
 }
 
 /** The x coordinates use the actual modeled price samples, including the final one. */

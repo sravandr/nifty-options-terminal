@@ -156,3 +156,4 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.4}#app{
 .strategies-page .strategy-card{height:auto}
 /* Toast stack: GEX level and setup alerts */
 .toast-stack{position:fixed;right:18px;bottom:18px;z-index:80;display:flex;flex-direction:column;align-items:flex-end;gap:8px;pointer-events:none}.toast-stack .level-toast{position:static;pointer-events:auto}.level-toast.clickable{cursor:pointer}.level-toast.clickable:hover{filter:brightness(1.08)}.setup-toast.side-ce{border-left-color:var(--green)}.setup-toast.side-pe{border-left-color:var(--red)}
+.chart-build-up{display:inline-flex;flex:none}.chart-build-up:empty{display:none}.chart-build-up .build-up{margin-left:3px}

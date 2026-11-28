@@ -175,7 +175,7 @@ const basisTone=value=>!Number.isFinite(value)||value===0?'':value>0?'positive':
 function chartPanel(id,kind,label,subtitle,side='',strike='',compact=false){
   const timeframe=state.timeframes[id],points=candles(kind,state.expiry,side||'CE',Number(strike)||ATM,timeframe),last=points.at(-1),pct=last?dayChange(kind,state.expiry,side||'CE',Number(strike)||ATM):null,headerPrice=chartHeaderPrice(kind,state.expiry,side,strike,timeframe);
   const available=optionChain(state.expiry),minStrike=available[0]?.strike??Infinity,maxStrike=available.at(-1)?.strike??-Infinity,value=Number(strike);
-  const title=kind==='option'?`<div class="option-title-line"><button type="button" class="strike-step" data-action="step-strike" data-side="${side}" data-step="-1" aria-label="Previous ${side} strike, ${fmt(value-50,0)}" title="Previous strike" ${value<=minStrike?'disabled':''}>${icon('left',14)}</button><strong>${label}</strong><button type="button" class="strike-step" data-action="step-strike" data-side="${side}" data-step="1" aria-label="Next ${side} strike, ${fmt(value+50,0)}" title="Next strike" ${value>=maxStrike?'disabled':''}>${icon('right',14)}</button></div>`:`<strong>${label}</strong>`;
+  const title=kind==='option'?`<div class="option-title-line"><button type="button" class="strike-step" data-action="step-strike" data-side="${side}" data-step="-1" aria-label="Previous ${side} strike, ${fmt(value-50,0)}" title="Previous strike" ${value<=minStrike?'disabled':''}>${icon('left',14)}</button><strong>${label}</strong><span class="chart-build-up" data-side="${side}">${chartBuildUp(side,value)}</span><button type="button" class="strike-step" data-action="step-strike" data-side="${side}" data-step="1" aria-label="Next ${side} strike, ${fmt(value+50,0)}" title="Next strike" ${value>=maxStrike?'disabled':''}>${icon('right',14)}</button></div>`:`<strong>${label}</strong>`;
   const menuOpen=state.timeframeMenu===id,indicatorsOpen=state.indicatorMenu===id;
   const profile=spotProfileSettings();
   const profileStatus=id==='spot'?spotProfileStatus():'';
@@ -186,6 +186,8 @@ function chartPanel(id,kind,label,subtitle,side='',strike='',compact=false){
   const source=!marketStatus()?.chain?'DEMO':loaded?liveHistoryComplete(kind,state.expiry,side||'CE',Number(strike)||ATM)?'FYERS':'FYERS · PARTIAL HISTORY':'FYERS · LOADING HISTORY';
   return `<section class="chart-panel ${compact?'chart-compact':''} ${kind==='option'?'option-chart':''} ${state.expanded===id?'chart-expanded':''}" aria-label="${label} chart"><div class="chart-heading"><div class="chart-title">${title}<span>${subtitle}</span></div><div class="chart-price"><strong>${Number.isFinite(headerPrice)?fmt(headerPrice):'—'}</strong><span class="${pct===null?'':pct>=0?'positive':'negative'}">${pct===null?'':`${pct>=0?'+':''}${pct.toFixed(2)}%`}</span></div>${id==='spot'?`<button type="button" class="gex-overlay-toggle ${gexOverlay?'active':''}" data-action="toggle-gex-overlay" aria-pressed="${gexOverlay}" title="Show call wall, put wall and gamma flip on NIFTY Spot">GEX</button>`:''}${kind==='option'?`<button type="button" class="chart-icon" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${state.expiry}" aria-label="Details for ${label}" title="Contract details">${icon('info',14)}</button>`:''}<button type="button" class="chart-icon" data-action="expand-chart" data-id="${id}" aria-label="${state.expanded===id?'Restore':'Expand'} ${label} chart" title="${state.expanded===id?'Restore':'Expand'} chart">${icon('expand',14)}</button></div>${timeframeWidget}<div class="chart-study-legend" hidden aria-label="Active indicator values"></div><canvas class="candle-canvas" data-chart-id="${id}" data-kind="${kind}" data-expiry="${state.expiry}" data-side="${side}" data-strike="${strike}" data-timeframe="${timeframe}" data-gex-overlay="${gexOverlay}" aria-label="${label} ${timeframe} candlestick chart"></canvas><button type="button" class="chart-jump-latest" data-action="jump-latest" data-id="${id}" aria-label="Jump to latest ${label} candle" title="Jump to latest candle" hidden>»</button><span class="chart-watermark">${source} · ${timeframe.toUpperCase()}${loaded?` · ${points.length} candles`:''}</span></section>`;
 }
+// LB / SB / SC / LU for the CE or PE chart's strike, from the latest chain snapshot (same rule as the option chain).
+function chartBuildUp(side,strike){return buildUpTag(optionQuote(side,Number(strike),state.expiry),{values:true})}
 function spotProfileStatus(){
   const profile=spotProfileSettings();if(profile.mode==='off')return '';
   const profileData=spotProfileSnapshot(state.expiry,SPOT,profile);
@@ -695,6 +697,8 @@ function refreshChainUi(expiries){
     }
     const profileCaption=document.querySelector('.spot-profile-status');
     if(profileCaption)profileCaption.outerHTML=spotProfileStatus();
+    // The CE/PE chart headers are not rebuilt on a chain refresh: update their build-up tags in place.
+    document.querySelectorAll('.chart-build-up').forEach(tag=>{const html=chartBuildUp(tag.dataset.side,state[tag.dataset.side.toLowerCase()]);if(tag.innerHTML!==html)tag.innerHTML=html});
     const chainStamp=document.querySelector('.top-asof');if(chainStamp)refreshLiveUi();
     redrawCandleCharts();
     return;

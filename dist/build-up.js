@@ -1,3 +1,5 @@
+import { compactAmount } from './data.js';
+
 // OI build-up from the chain snapshot: premium change and OI change versus the previous close.
 const LABELS = {
   LB: ['Long build-up', 'Premium and open interest both rose'],
@@ -13,9 +15,12 @@ export function buildUp(quote) {
   return oi > 0 ? (price > 0 ? 'LB' : 'SB') : (price > 0 ? 'SC' : 'LU');
 }
 
-export function buildUpTag(quote) {
+/** values: also state the premium and OI changes in the tooltip (used where the chain row is not on screen). */
+export function buildUpTag(quote, { values = false } = {}) {
   const code = buildUp(quote);
   if (!code) return '';
   const [label, detail] = LABELS[code];
-  return ` <small class="build-up ${code.toLowerCase()}" title="${label}: ${detail} versus the previous close (chain snapshot).">${code}</small>`;
+  const price = Number(quote.ltpChange), oi = Number(quote.oiChange);
+  const numbers = values ? ` (premium ${price > 0 ? '+' : '−'}${Math.abs(price).toFixed(2)}, OI ${oi > 0 ? '+' : ''}${compactAmount(oi)})` : '';
+  return ` <small class="build-up ${code.toLowerCase()}" title="${label}: ${detail} versus the previous close${numbers} (chain snapshot).">${code}</small>`;
 }

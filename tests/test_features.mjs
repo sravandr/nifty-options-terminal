@@ -87,3 +87,57 @@ test('GEX page shows the net gamma panel from the saved session', async () => {
   const order = ['Walls, spot and flip through the session', 'Net gamma through the session', 'Gamma exposure through the session'].map(title => page.root.innerHTML.indexOf(title));
   assert.deepEqual([...order].sort((a, b) => a - b), order);
 });
+
+// 3. Rolling ATM straddle with VWAP -----------------------------------------------
+const straddlePoints = () => [
+  { time: at(9, 15), atm: 25050, straddle: 180, vwap: 180, volume: 20 },
+  { time: at(9, 16), atm: 25050, straddle: 190, vwap: 186, volume: 30 },
+  { time: at(9, 17), atm: 25100, straddle: 170, vwap: 180, volume: 40 },
+  { time: at(9, 30), atm: 25100, straddle: 168, vwap: 176, volume: 40 },   // 13-minute gap before this
+];
+test('straddle chart draws straddle and VWAP, shades buyer and seller runs, marks ATM changes', async () => {
+  const { straddleChart } = await import('../dist/straddle.js');
+  const svg = straddleChart(straddlePoints(), { sessionStart: at(9, 15), sessionEnd: at(15, 40), width: 600, height: 220 });
+  assert.equal((svg.match(/class="straddle-line"/g) || []).length, 2);           // split at the gap
+  assert.equal((svg.match(/class="straddle-vwap"/g) || []).length, 2);
+  assert.match(svg, /class="straddle-zone buyers"/);
+  assert.match(svg, /class="straddle-zone sellers"/);
+  assert.match(svg, /<title>ATM 25,050 → 25,100 at 09:17<\/title>/);
+  assert.equal(straddleChart([], {}), '');
+});
+
+test('straddle card states where the straddle is against VWAP and what that favours', async () => {
+  const { renderStraddleCard } = await import('../dist/straddle.js');
+  const data = { points: straddlePoints(), sessionStart: at(9, 15), sessionEnd: at(15, 40), method: 'm',
+    latest: { ...straddlePoints()[3], side: 'below', since: at(9, 17) } };
+  const html = renderStraddleCard({ data }, { live: true, width: 600 });
+  assert.match(html, /<h2>ATM straddle vs VWAP<\/h2>/);
+  assert.match(html, /Straddle <b>168\.00<\/b>/);
+  assert.match(html, /VWAP <b>176\.00<\/b>/);
+  assert.match(html, /class="straddle-verdict sellers"[^>]*>Below VWAP since 09:17 · premiums decaying, favours sellers</);
+  assert.match(html, /ATM <b>25,100<\/b>/);
+  assert.match(renderStraddleCard({ data: { ...data, latest: { ...data.latest, side: 'above' } } }, { live: true }), /favours buyers/);
+  assert.match(renderStraddleCard(null, { live: false }), /Available with FYERS data/);
+  assert.match(renderStraddleCard({ loading: true }, { live: true }), /Loading/);
+  assert.match(renderStraddleCard({ error: '503' }, { live: true }), /unavailable: 503/);
+});
+
+test('Analytics page loads the straddle for the selected expiry and shows the card', async () => {
+  const chain = makeChain({});
+  const feed = { mode: 'live', market: 'closed', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1'], quotes: {}, futureSymbol: 'F', trends: {} };
+  setLiveState(feed);
+  const requested = [];
+  const data = { points: straddlePoints(), sessionStart: at(9, 15), sessionEnd: at(15, 40), method: 'm', expiry: 'E1',
+    latest: { ...straddlePoints()[3], side: 'below', since: at(9, 17) } };
+  const page = fakePage('#/analytics', feed, { fetch: async url => {
+    const text = String(url);
+    if (text === '/api/state') return { ok: true, json: async () => feed };
+    if (text.startsWith('/api/straddle')) { requested.push(text); return { ok: true, json: async () => data }; }
+    return { ok: false, status: 503, text: async () => '' };
+  } });
+  await import('../dist/app.js?straddle-page-test');
+  await settle(); await settle();
+  assert.deepEqual(requested, ['/api/straddle?expiry=E1']);
+  assert.match(page.root.innerHTML, /class="panel analytics-card straddle-card"/);
+  assert.match(page.root.innerHTML, /favours sellers/);
+});

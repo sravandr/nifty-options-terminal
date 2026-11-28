@@ -32,6 +32,7 @@ from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
 from market_session import CLOSE_MINUTE, OPEN_MINUTE, is_session_time, session_bounds
 from store import CANDLE_FIELDS, Store, merge_candle
+from straddle import rolling_straddle
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
 
 
@@ -1434,6 +1435,21 @@ async def tape(request):
     return json_response(payload)
 
 
+async def straddle(request):
+    """Rolling ATM straddle and its VWAP through the latest session of one expiry."""
+    expiry = request.query.get("expiry", "") or collector.expiry
+    chain = collector.chains.get(expiry) or await asyncio.to_thread(collector.store.latest_chain, expiry)
+    if not chain:
+        raise web.HTTPNotFound(text="Expiry has no saved chain")
+    start, end = session_bounds(chain["observedAt"])
+    symbols = tape_symbols(chain)
+    candles = await asyncio.to_thread(collector.store.candles_between, symbols, start, end)
+    for symbol in candles:
+        candles[symbol] = collector.overlay_pending(symbol, candles[symbol], start, end)
+    payload = await asyncio.to_thread(rolling_straddle, chain, candles, SPOT, start, end)
+    return json_response({**payload, "expiry": expiry, "observedAt": chain["observedAt"]})
+
+
 async def chain_session(request):
     """Straddle, expected move, ATM IV, PCR and max pain through the latest session."""
     expiry = request.query.get("expiry", "")
@@ -1700,6 +1716,7 @@ def make_app():
     app.router.add_get("/api/gex-session", gex_session)
     app.router.add_get("/api/chain-session", chain_session)
     app.router.add_get("/api/tape", tape)
+    app.router.add_get("/api/straddle", straddle)
     app.router.add_get("/api/news", news)
     app.router.add_post("/api/selection", select_expiry)
     app.router.add_post("/api/watch", watch_contract)

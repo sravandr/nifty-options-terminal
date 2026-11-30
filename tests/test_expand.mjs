@@ -131,3 +131,18 @@ test('IV skew and PCR share the left column, beside OI change by strike', async 
   assert.ok(vol > pair && pcr > vol && close > pcr, 'vol-card then pcr-card inside the pair');
   assert.ok(html.indexOf('oi-card') > close, 'OI change by strike follows the pair');
 });
+
+test('a failing straddle request is not retried in a loop', async () => {
+  const { root } = page('#/analytics');
+  const requests = [];
+  const base = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).startsWith('/api/straddle')) { requests.push(url); return { ok: false, status: 404, text: async () => '' }; }
+    return base(url);
+  };
+  globalThis.document.querySelector = () => null;      // the card is not found, so the loader falls back to a full render
+  await import('../dist/app.js?straddle-retry-test');
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.match(root.innerHTML, /Straddle unavailable: 404/);
+});

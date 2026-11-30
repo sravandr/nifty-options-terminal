@@ -386,7 +386,7 @@ function detailedAnalytics(){
   const spotChange=spotLine.change,ceChange=ceLine.change,peChange=peLine.change;
   const sessionDate=session.start?new Date(session.start*1000).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short'}):'';
   const response=historyReady?multiLineByTime([{name:'NIFTY',points:spotLine.points,color:'#69aee5'},{name:'CE',points:ceLine.points,color:'#34bfa4'},{name:'PE',points:peLine.points,color:'#e17884'}],680,270):'<div class="mini-empty">Loading FYERS candle history for the selected contracts.</div>';
-  const callIv=rows.map(r=>r.ce.iv),putIv=rows.map(r=>r.pe.iv),skew=multiLine([{name:'Call IV',values:callIv,color:'#34bfa4'},{name:'Put IV',values:putIv,color:'#e17884'}],580,250);
+  const smile=side=>rows.filter(r=>Number(r[side].iv)>0).map(r=>({time:r.strike,value:Number(r[side].iv)})),skew=multiLineByTime([{name:'Call IV',points:smile('ce'),color:'#34bfa4'},{name:'Put IV',points:smile('pe'),color:'#e17884'}],580,250);
   const trend=chainTrend(draft.expiry),pcr=trend.length?trend.map(x=>x.pcr||0):dataMode()==='demo'?Array.from({length:30},(_,i)=>.82+i*.004+Math.sin(i*.67)*.035):[],oi=trend.length?trend.map(x=>x.nearOi):dataMode()==='demo'?Array.from({length:30},(_,i)=>50+i*.9+Math.cos(i*.45)*4):[];
   const oiMapRows=rows.filter(r=>Math.abs(r.strike-(marketStatus()?.chains?.[draft.expiry]?.atm||ATM))<=250);
   const oiMapMax=Math.max(0,...oiMapRows.flatMap(r=>[Math.abs(r.ce.oiChange),Math.abs(r.pe.oiChange)]).filter(Number.isFinite));
@@ -403,12 +403,14 @@ async function loadStraddle(force=false){
   if(getRoute()!=='/analytics'||!marketStatus()?.chain)return;
   const expiry=state.draft['/analytics'].expiry,cached=straddleCache.get(expiry);
   if(cached?.loading||cached?.data&&!force&&(marketStatus()?.market!=='open'||Date.now()-cached.fetchedAt<60000))return;
+  // A failed request waits a minute: re-rendering to show the error must not ask again at once.
+  if(cached?.error&&!force&&Date.now()-(cached.errorAt||0)<60000)return;
   straddleCache.set(expiry,{...cached,loading:true});
   try{
     const response=await fetch(`/api/straddle?${new URLSearchParams({expiry})}`);
     if(!response.ok)throw new Error(`${response.status}`);
     straddleCache.set(expiry,{data:await response.json(),fetchedAt:Date.now()});
-  }catch(error){straddleCache.set(expiry,{...cached,loading:false,error:error.message})}
+  }catch(error){straddleCache.set(expiry,{...cached,loading:false,error:error.message,errorAt:Date.now()})}
   if(getRoute()!=='/analytics'||state.draft['/analytics'].expiry!==expiry)return;
   // Replace only the card, so the tape and the page keep their place.
   const card=document.querySelector('.straddle-card'),html=straddleCardHtml(expiry,true);

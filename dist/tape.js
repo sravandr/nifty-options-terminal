@@ -45,6 +45,10 @@ export function setTapeSettings(patch) {
   return tapeSettings();
 }
 
+// Set by the page before rendering: whether the tape panel is expanded, and its expand button.
+let expand = { expanded: false, button: '' };
+export function setTapeExpand(next) { expand = { ...expand, ...next }; }
+
 const cache = new Map();
 // date: null follows the latest session (live); an ISO date shows that saved past session.
 const mounted = { expiry: null, date: null, panel: null, follow: true, scrollLeft: 0, hover: null };
@@ -81,7 +85,7 @@ export function renderTapeSection(expiry) {
   const body = live
     ? `<div class="tape-body"><canvas class="tape-labels" aria-hidden="true"></canvas><div class="tape-scroll"><canvas class="tape-canvas" role="img" aria-label="Options tape for ${escapeHtml(expiry)}: strikes by time"></canvas></div><div class="tape-tip" hidden></div></div>`
     : '<div class="mini-empty">Available with FYERS data: the tape is built from saved 1-minute option candles and chain snapshots.</div>';
-  return `<section class="panel tape-panel" data-expiry="${escapeHtml(expiry)}"><div class="tape-head"><div><span class="eyebrow">STRIKE × TIME · ATM ±5 · SPIKES ACROSS ±10</span><h2>Options tape</h2></div><div class="tape-session"><span class="tape-nav" role="group" aria-label="Tape session"><button type="button" data-tape-nav="prev" aria-label="Previous session" disabled>‹</button><b class="tape-date">—</b><button type="button" data-tape-nav="next" aria-label="Next session" disabled>›</button><button type="button" data-tape-nav="today" class="tape-today" disabled>Today</button></span><span class="tape-status"></span></div></div><div class="tape-subhead">${legend}<div class="tape-controls">${controls}</div></div>${body}<p class="panel-note tape-note">Premium direction is the option's own: a rising PE premium usually means NIFTY fell. Spike = bucket volume ≥ 2× the contract's average of its previous 20 traded buckets; a broad spike counts ATM ±10 strikes, including ones not shown. OI and setups use the latest 3-minute chain snapshot in each bucket; heuristics, not signals.</p></section>`;
+  return `<section class="panel tape-panel${expand.expanded ? ' panel-expanded' : ''}" data-expiry="${escapeHtml(expiry)}"><div class="tape-head"><div><span class="eyebrow">STRIKE × TIME · ATM ±5 · SPIKES ACROSS ±10</span><h2>Options tape</h2></div><div class="tape-session"><span class="tape-nav" role="group" aria-label="Tape session"><button type="button" data-tape-nav="prev" aria-label="Previous session" disabled>‹</button><b class="tape-date">—</b><button type="button" data-tape-nav="next" aria-label="Next session" disabled>›</button><button type="button" data-tape-nav="today" class="tape-today" disabled>Today</button></span><span class="tape-status"></span>${expand.button || ''}</div></div><div class="tape-subhead">${legend}<div class="tape-controls">${controls}</div></div>${body}<p class="panel-note tape-note">Premium direction is the option's own: a rising PE premium usually means NIFTY fell. Spike = bucket volume ≥ 2× the contract's average of its previous 20 traded buckets; a broad spike counts ATM ±10 strikes, including ones not shown. OI and setups use the latest 3-minute chain snapshot in each bucket; heuristics, not signals.</p></section>`;
 }
 
 function colors() {

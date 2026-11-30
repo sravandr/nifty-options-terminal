@@ -75,9 +75,9 @@ export function straddleChart(points, { width = 760, height = 240, sessionStart 
 }
 
 /** The Analytics card. cached: {data, loading, error} from /api/straddle. */
-export function renderStraddleCard(cached, { live = true, width = 760 } = {}) {
-  const head = `<div class="feature-head"><div><span class="eyebrow">ROLLING ATM · 1-MINUTE</span><h2>ATM straddle vs VWAP</h2></div><span class="legend"><i style="background:${COLORS.straddle}"></i> Straddle <i style="background:${COLORS.vwap}"></i> VWAP <i style="background:${COLORS.buyers}"></i> Above: buyers <i style="background:${COLORS.sellers}"></i> Below: sellers</span></div>`;
-  const wrap = body => `<section class="panel analytics-card straddle-card">${head}${body}</section>`;
+export function renderStraddleCard(cached, { live = true, width = 760, height = 240, expanded = false, button = null } = {}) {
+  const head = `<div class="feature-head"><div><span class="eyebrow">ROLLING ATM · 1-MINUTE</span><h2>ATM straddle vs VWAP</h2></div><div class="feature-tools"><span class="legend"><i style="background:${COLORS.straddle}"></i> Straddle <i style="background:${COLORS.vwap}"></i> VWAP <i style="background:${COLORS.buyers}"></i> Above: buyers <i style="background:${COLORS.sellers}"></i> Below: sellers</span>${button ?? `<button type="button" class="chart-icon panel-expand" data-action="expand-chart" data-id="straddle" aria-label="Expand ATM straddle vs VWAP" title="Expand panel"></button>`}</div></div>`;
+  const wrap = body => `<section class="panel analytics-card straddle-card${expanded ? ' panel-expanded' : ''}"${expanded ? ` style="--expanded-chart-h:${height}px"` : ''}>${head}${body}</section>`;
   if (!live) return wrap('<div class="mini-empty">Available with FYERS data: built from saved 1-minute ATM option candles.</div>');
   const data = cached?.data, latest = data?.latest;
   if (!data) return wrap(`<div class="mini-empty">${cached?.error ? `Straddle unavailable: ${escapeHtml(cached.error)}` : 'Loading saved candles…'}</div>`);
@@ -86,6 +86,6 @@ export function renderStraddleCard(cached, { live = true, width = 760 } = {}) {
   const verdict = latest.side === 'above' ? ['buyers', `Above VWAP since ${clock(latest.since)} · premiums expanding, favours buyers`]
     : latest.side === 'below' ? ['sellers', `Below VWAP since ${clock(latest.since)} · premiums decaying, favours sellers`] : ['', 'At VWAP'];
   const kpis = `<div class="straddle-kpis"><span>Straddle <b>${fmt(latest.straddle)}</b></span><span>VWAP <b>${finite(latest.vwap) ? fmt(latest.vwap) : '—'}</b></span><span>ATM <b>${fmt(latest.atm, 0)}</b></span><span>Since ${clock(first.time)} <b class="${change > 0 ? 'positive' : change < 0 ? 'negative' : ''}">${change > 0 ? '+' : change < 0 ? '−' : ''}${fmt(Math.abs(change))}</b></span><span class="straddle-verdict ${verdict[0]}" title="${escapeHtml(data.method)}">${verdict[1]}</span></div>`;
-  const chart = straddleChart(data.points, { width, sessionStart: data.sessionStart, sessionEnd: data.sessionEnd });
+  const chart = straddleChart(data.points, { width, height, sessionStart: data.sessionStart, sessionEnd: data.sessionEnd });
   return wrap(`${kpis}<div class="analytics-chart">${chart}</div><p class="panel-note">${escapeHtml(data.method)} The ATM strike changed ${atmChanges(data.points)} time${atmChanges(data.points) === 1 ? '' : 's'} this session; at each change the straddle can step by the difference between the two strikes' straddles. As of ${clock(latest.time)} IST.</p>`);
 }

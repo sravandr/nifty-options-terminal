@@ -80,12 +80,13 @@ function legend(lines) {
   return `<div class="strike-oi-legend"><div class="strike-oi-row head"><i></i><b>STRIKE</b><span></span><span>OI</span><span>Δ SESSION</span></div>${rows}</div>`;
 }
 
-export function renderStrikeOiCard(cached, {live = true, mode = 'oi', width = 620} = {}) {
+export function renderStrikeOiCard(cached, {live = true, mode = 'oi', width = 620, height = 220, expanded = false, button = ''} = {}) {
   const toggle = `<div class="segmented strike-oi-toggle" role="group" aria-label="OI display">${[['oi', 'Open interest'], ['change', 'Change since open']].map(([value, label]) =>
     `<button type="button" data-action="oi-strike-mode" data-value="${value}" class="${mode === value ? 'active' : ''}" aria-pressed="${mode === value}">${label}</button>`).join('')}</div>`;
-  const head = `<div class="feature-head"><div><span class="eyebrow">SAVED CHAIN SNAPSHOTS</span><h2>OI by strike through the session</h2></div>${live ? toggle : ''}</div>`;
-  if (!live) return `<section class="panel analytics-card strike-oi-card">${head}<div class="mini-empty">Available with FYERS chain snapshots.</div></section>`;
-  const data = cached?.strikeOi, range = {mode, width, height: 220, sessionStart: cached?.sessionStart, sessionEnd: cached?.sessionEnd};
+  const head = `<div class="feature-head"><div><span class="eyebrow">SAVED CHAIN SNAPSHOTS</span><h2>OI by strike through the session</h2></div><div class="feature-tools">${live ? toggle : ''}${button}</div></div>`;
+  const open = `<section class="panel analytics-card strike-oi-card${expanded ? ' panel-expanded' : ''}"${expanded ? ` style="--expanded-chart-h:${height}px"` : ''}>`;
+  if (!live) return `${open}${head}<div class="mini-empty">Available with FYERS chain snapshots.</div></section>`;
+  const data = cached?.strikeOi, range = {mode, width, height, sessionStart: cached?.sessionStart, sessionEnd: cached?.sessionEnd};
   const panel = side => {
     const lines = strikeOiLines(data, side, mode);
     const chart = strikeOiChart(lines, {...range, side});
@@ -95,5 +96,5 @@ export function renderStrikeOiCard(cached, {live = true, mode = 'oi', width = 62
   const status = cached?.points && !data ? 'This collector predates the per-strike OI feed; restart it (python server/service.py) to load this chart.' : cached?.error ? `Session history unavailable: ${cached.error.replace(/[&<>"']/g, '')}.` : cached?.loading && !series.length ? 'Loading saved chain summaries…' :
     series.length ? `${series.length} snapshots · ${clock(series[0].time)}–${clock(series.at(-1).time)} IST.` : 'Waiting for saved chain snapshots.';
   const note = `${status} Strikes are the current ATM ${finite(data?.atm) ? number(data.atm) : ''} and three listed strikes each side, fixed for the whole session so each line is one contract; when ATM moves, the set re-centres on the next snapshot. Δ session = latest OI minus the strike's first saved OI today. Rising OI with a falling premium usually means writing; OI alone does not show direction. Gaps stay open where no snapshot was saved.`;
-  return `<section class="panel analytics-card strike-oi-card">${head}<div class="strike-oi-panels">${panel('CE')}${panel('PE')}</div><p class="panel-note">${note}</p></section>`;
+  return `${open}${head}<div class="strike-oi-panels">${panel('CE')}${panel('PE')}</div><p class="panel-note">${note}</p></section>`;
 }

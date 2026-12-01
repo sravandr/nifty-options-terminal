@@ -33,6 +33,8 @@ test('Watchlist lists the major NIFTY indices after NIFTY 50, futures and VIX', 
   assert.match(card, /NIFTY Financial Services<small>[^<]*<\/small><\/strong><span>26,010.50<\/span><b class="negative">−0\.46%<\/b>/);
   assert.match(card, /NIFTY IT<small>[^<]*<\/small><\/strong><span>—<\/span><b class="">—<\/b>/);
   assert.match(card, /FYERS quotes · 11:00/);
+  // A labelled separator sits between India VIX and the first index row.
+  assert.match(card, /India VIX<\/strong>.*?<\/div><div class="watch-group" role="separator">NIFTY indices<\/div><div class="watch-row"><strong>NIFTY Bank/s);
   assert.doesNotMatch(card, /BANKNIFTY/);                    // the demo row is not shown with live data
   // A fresh index snapshot from the collector redraws the page.
   const next = { ...indices, observedAt: at + 55, rows: indices.rows.map(row => row.ltp ? { ...row, ltp: row.ltp + 10 } : row) };

@@ -534,7 +534,7 @@ function watchIndexRows(){
   const snapshot=marketStatus()?.chain?marketStatus()?.indices:null;
   if(!snapshot?.rows?.length)return '';
   const clock=new Date(snapshot.observedAt*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false});
-  return snapshot.rows.map(row=>{
+  return '<div class="watch-group" role="separator">NIFTY indices</div>'+snapshot.rows.map(row=>{
     const pct=Number.isFinite(row.changePercent)?row.changePercent:null;
     const move=pct===null?'—':`${pct>=0?'+':'−'}${Math.abs(pct).toFixed(2)}%`,tone=pct===null||pct===0?'':pct>0?'positive':'negative';
     return `<div class="watch-row"><strong>${escapeHtml(row.name)}<small>Index · FYERS quotes · ${clock}</small></strong><span>${Number.isFinite(row.ltp)?fmt(row.ltp):'—'}</span><b class="${tone}">${move}</b></div>`;

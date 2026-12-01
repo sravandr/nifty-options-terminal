@@ -6,6 +6,7 @@ const num = (value, digits = 0) => finite(value) ? new Intl.NumberFormat('en-IN'
 const signed = (value, digits = 1, suffix = '') => finite(value) ? `${value > 0 ? '+' : value < 0 ? '−' : ''}${num(Math.abs(value), digits)}${suffix}` : '—';
 const tone = value => !finite(value) || value === 0 ? '' : value > 0 ? 'positive' : 'negative';
 const clock = seconds => finite(seconds) ? new Date(seconds * 1000).toLocaleTimeString('en-IN', {timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false}) : '—';
+import { sessionDay, inSession } from './session.js';
 const day = seconds => new Date(seconds * 1000).toLocaleDateString('en-IN', {timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short'});
 
 export const SETUP_GUIDE = {
@@ -23,6 +24,46 @@ const STATE = {ready: ['Ready', 'ready'], watch: ['Triggered · checks open', 'w
 
 export const readyCount = snapshot => (snapshot?.setups || []).filter(setup => setup.state === 'ready').length;
 
+const CHART_W = 340, CHART_H = 132, PAD = {left: 4, right: 86, top: 8, bottom: 16};
+/** Today's 5m NIFTY bars with the setup's level, stop, target and signal bar. Empty string when there is nothing to draw. */
+export function setupChart(setup, bars, {spot} = {}) {
+  const last = bars?.at(-1);
+  if (!last) return '';
+  const today = bars.filter(bar => sessionDay(bar.time) === sessionDay(last.time) && inSession(bar.time));
+  if (!today.length) return '';
+  const sign = setup.side === 'PE' ? -1 : 1;
+  const target = finite(setup.room) && finite(spot) ? spot + sign * setup.room : null;
+  const lows = today.map(bar => bar.low), highs = today.map(bar => bar.high);
+  let lo = Math.min(...lows), hi = Math.max(...highs);
+  for (const value of [setup.level?.price, setup.invalidation]) if (finite(value)) { lo = Math.min(lo, value); hi = Math.max(hi, value); }
+  // A target further than the bars' own range is pinned to the edge, so the bars stay readable.
+  const reach = Math.max(hi - lo, 20);
+  const targetFits = finite(target) && target <= hi + reach && target >= lo - reach;
+  if (targetFits) { lo = Math.min(lo, target); hi = Math.max(hi, target); }
+  const margin = (hi - lo) * .06 || 5; lo -= margin; hi += margin;
+  const plotW = CHART_W - PAD.left - PAD.right, plotH = CHART_H - PAD.top - PAD.bottom;
+  const slots = Math.max(today.length, 24), step = plotW / slots, body = Math.max(1.5, step * .62);
+  const x = i => PAD.left + step * (i + .5), y = value => PAD.top + (hi - value) / (hi - lo) * plotH;
+  const candles = today.map((bar, i) => {
+    const up = bar.close >= bar.open, top = y(Math.max(bar.open, bar.close)), height = Math.max(1, Math.abs(y(bar.open) - y(bar.close)));
+    return `<g class="setup-candle ${up ? 'up' : 'down'}"><line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${y(bar.high).toFixed(1)}" y2="${y(bar.low).toFixed(1)}"/><rect x="${(x(i) - body / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${body.toFixed(1)}" height="${height.toFixed(1)}"/></g>`;
+  }).join('');
+  const lines = [];
+  if (finite(setup.level?.price)) lines.push({cls: 'level', y: y(setup.level.price), label: `Level ${num(setup.level.price)}`});
+  if (finite(setup.invalidation)) lines.push({cls: 'stop', y: y(setup.invalidation), label: `Stop ${num(setup.invalidation)}`});
+  if (finite(target)) lines.push({cls: 'target', y: targetFits ? y(target) : target > hi ? PAD.top + 2 : PAD.top + plotH - 2,
+    label: `Target ${num(target)}${targetFits ? '' : target > hi ? ' ↑' : ' ↓'}`});
+  // Labels sit at least 10 px apart, top to bottom.
+  [...lines].sort((a, b) => a.y - b.y).forEach((line, i, sorted) => { line.labelY = i ? Math.max(line.y, sorted[i - 1].labelY + 10) : line.y; });
+  const drawn = lines.map(line => `<line class="setup-line ${line.cls}" x1="${PAD.left}" x2="${CHART_W - PAD.right + 4}" y1="${line.y.toFixed(1)}" y2="${line.y.toFixed(1)}"/><text class="setup-label ${line.cls}" x="${CHART_W - PAD.right + 7}" y="${(line.labelY + 3.5).toFixed(1)}">${esc(line.label)}</text>`).join('');
+  // The signal bar: `at` is its close, so the bar starts 5 minutes earlier.
+  const signalIndex = finite(setup.at) ? today.findIndex(bar => bar.time === setup.at - 300) : -1;
+  const signal = signalIndex >= 0 ? `<rect class="setup-signal ${setup.side === 'PE' ? 'pe' : 'ce'}" x="${(x(signalIndex) - step / 2).toFixed(1)}" y="${PAD.top}" width="${step.toFixed(1)}" height="${plotH}"/>` : '';
+  const ticks = [today[0], today[Math.floor(today.length / 2)], last].filter((bar, i, all) => all.indexOf(bar) === i)
+    .map((bar, i, shown) => `<text class="setup-axis" x="${x(today.indexOf(bar)).toFixed(1)}" y="${CHART_H - 4}" text-anchor="${!i ? 'start' : i === shown.length - 1 ? 'end' : 'middle'}">${clock(bar.time)}</text>`).join('');
+  return `<svg class="setup-chart" viewBox="0 0 ${CHART_W} ${CHART_H}" role="img" aria-label="${esc(setup.name)}: today's 5-minute NIFTY bars with level, stop and target">${signal}${candles}${drawn}${ticks}</svg>`;
+}
+
 function check(item) {
   const mark = item.ok === true ? '✓' : item.ok === false ? '✗' : '–';
   return `<li class="${item.ok === true ? 'ok' : item.ok === false ? 'fail' : 'unknown'}"><b>${mark}</b><span>${esc(item.label)}</span><small>${esc(item.detail)}</small></li>`;
@@ -35,7 +76,7 @@ function suggestion(setup, suggest) {
   return `<div class="setup-pick" title="${esc(pick.why)}"><span>Contract</span><b>${setup.side} ${num(pick.strike)}</b><em>${esc(pick.tag)}</em><span>LTP ₹${num(pick.ltp, 2)}</span><strong class="${pick.score >= 3.5 ? 'positive' : pick.score < 2.5 ? 'negative' : ''}">Quality ${finite(pick.score) ? pick.score.toFixed(2) : '—'}</strong><span>15m resp ${pick.response ?? '—'}/5</span></div>`;
 }
 
-export function renderSetupCard(setup, {suggest, roomNeeded} = {}) {
+export function renderSetupCard(setup, {suggest, roomNeeded, bars, spot} = {}) {
   const [label, cls] = STATE[setup.state] || STATE.off;
   const side = setup.side ? `<span class="setup-side ${setup.side === 'CE' ? 'ce' : 'pe'}">${setup.side}</span>` : '';
   const facts = [
@@ -44,14 +85,15 @@ export function renderSetupCard(setup, {suggest, roomNeeded} = {}) {
     finite(setup.invalidation) ? `Invalid beyond <b>${num(setup.invalidation, 1)}</b>` : '',
     finite(setup.at) ? `Bar <b>${clock(setup.at)}</b>` : '',
   ].filter(Boolean).join(' · ');
-  return `<article class="panel setup-card state-${cls}" data-setup="${esc(setup.key)}"><header><div><h3>${esc(setup.name)}</h3><p>${esc(setup.summary || '')}</p></div><div class="setup-status">${side}<span class="setup-state ${cls}">${label}</span></div></header>${facts ? `<div class="setup-facts">${facts}</div>` : ''}${setup.checks?.length ? `<ul class="setup-checks">${setup.checks.map(check).join('')}</ul>` : ''}${suggestion(setup, suggest)}<p class="setup-guide">${esc(SETUP_GUIDE[setup.key] || '')}</p></article>`;
+  return `<article class="panel setup-card state-${cls}" data-setup="${esc(setup.key)}"><header><div><h3>${esc(setup.name)}</h3><p>${esc(setup.summary || '')}</p></div><div class="setup-status">${side}<span class="setup-state ${cls}">${label}</span></div></header>${facts ? `<div class="setup-facts">${facts}</div>` : ''}${['ready', 'watch', 'forming'].includes(setup.state) ? setupChart(setup, bars, {spot}) : ''}${setup.checks?.length ? `<ul class="setup-checks">${setup.checks.map(check).join('')}</ul>` : ''}${suggestion(setup, suggest)}<p class="setup-guide">${esc(SETUP_GUIDE[setup.key] || '')}</p></article>`;
 }
 
 export function renderSetupGrid(snapshot, helpers = {}) {
   if (!snapshot) return `<div class="setup-grid"><div class="mini-empty">Setups need the FYERS live feed, a chain snapshot and today's candles.</div></div>`;
   const order = {ready: 0, watch: 1, forming: 2, off: 3, unavailable: 4};
+  const bars = helpers.bars?.() || [];
   const cards = [...(snapshot.setups || [])].sort((a, b) => (order[a.state] ?? 5) - (order[b.state] ?? 5)).map(setup =>
-    renderSetupCard(setup, {...helpers, roomNeeded: snapshot.roomNeeded})).join('');
+    renderSetupCard(setup, {...helpers, roomNeeded: snapshot.roomNeeded, bars, spot: snapshot.spot})).join('');
   const head = `<div class="setup-grid-head"><span>${snapshot.fresh ? `Evaluated on the 5m bar closing ${clock(snapshot.at)} IST · spot ${num(snapshot.spot, 1)} · avg 5m bar ${num(snapshot.barRange)} pts` : 'Waiting for fresh completed 5m bars'}</span><span>${readyCount(snapshot)} ready</span></div>`;
   return `<div class="setup-grid">${head}<div class="setup-cards">${cards}</div></div>`;
 }

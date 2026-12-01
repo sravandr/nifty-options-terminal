@@ -473,6 +473,7 @@ function suggestContract(side,spotBars){
 function setupHelpers(){
   let spotBars=null;
   return {suggest:side=>suggestContract(side,spotBars??=candles('spot',marketStatus()?.expiry||state.expiry,'CE',ATM,'1m')),
+    bars:()=>candles('spot',marketStatus()?.expiry||state.expiry,'CE',ATM,'5m'),
     ltp:draft=>{const strike=Number(draft.strike);return strike?optionQuote(draft.side,strike,draft.expiry||state.expiry).ltp:null}};
 }
 function strategiesPage(){
@@ -628,6 +629,7 @@ async function loadHistory(kind,expiry,side,strike,force=false,since=null){
             writeChartHeader(panel);
           });
         }else if(getRoute()==='/analytics')render();
+        else if(getRoute()==='/strategies'&&kind==='spot'){const grid=document.querySelector('.setup-grid');if(!grid)render();else if(dataMode()!=='demo')grid.outerHTML=renderSetupGrid(marketStatus()?.setups,setupHelpers())}
       }
     }else if(getRoute()==='/'){
       document.querySelectorAll('.candle-canvas').forEach(canvas=>{
@@ -655,6 +657,7 @@ function ensureVisibleHistory(){
     loadHistory('spot',state.expiry,'CE',ATM);
     for(const [side,strike] of [['CE',state.ce],['PE',state.pe]]){watchContract(state.expiry,side,strike);loadHistory('option',state.expiry,side,strike)}
   }
+  if(getRoute()==='/strategies')loadHistory('spot',state.expiry,'CE',ATM);
   if(getRoute()==='/analytics'){
     loadHistory('spot',state.expiry,'CE',ATM);
     loadHistory('option',state.expiry,'CE',state.ce);

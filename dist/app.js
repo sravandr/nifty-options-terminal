@@ -529,11 +529,22 @@ async function reloadJournal(){
   try{strategyData.journal=await (await fetch('/api/journal')).json()}catch(error){strategyData.journal={error:error.message}}
   if(getRoute()==='/strategies')render();
 }
+// Major NIFTY indices (live data only), from the collector's batched quotes; a missing quote shows dashes.
+function watchIndexRows(){
+  const snapshot=marketStatus()?.chain?marketStatus()?.indices:null;
+  if(!snapshot?.rows?.length)return '';
+  const clock=new Date(snapshot.observedAt*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false});
+  return snapshot.rows.map(row=>{
+    const pct=Number.isFinite(row.changePercent)?row.changePercent:null;
+    const move=pct===null?'—':`${pct>=0?'+':'−'}${Math.abs(pct).toFixed(2)}%`,tone=pct===null||pct===0?'':pct>0?'positive':'negative';
+    return `<div class="watch-row"><strong>${escapeHtml(row.name)}<small>Index · FYERS quotes · ${clock}</small></strong><span>${Number.isFinite(row.ltp)?fmt(row.ltp):'—'}</span><b class="${tone}">${move}</b></div>`;
+  }).join('');
+}
 function basicPage(route){
   if(route==='/strategies')return strategiesPage();
   if(route==='/news'){const {data,error,loading,newKeys}=newsController.getState();return renderNewsPage(data,error,loading,newKeys)}
   const quoteMove=kind=>{const change=dayChange(kind);return change===null?'—':`${change>=0?'+':'−'}${Math.abs(change).toFixed(2)}%`};
-  return `<div class="detail-page basic-page">${pageHeader('MARKET WATCH','Watchlist','A quick view of related indices and pinned option contracts.')}<div class="basic-grid"><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">INDICES · ${marketStatus()?.chain?'FYERS':'DEMO'}</span><h2>Related markets</h2></div></div>${[['NIFTY 50',fmt(SPOT),quoteMove('spot')],['NIFTY Futures',marketStatus()?.chain&&!marketStatus()?.quotes?.[marketStatus()?.futureSymbol]?'—':fmt(FUTURE),quoteMove('future')],...(marketStatus()?.chain?[]:[['BANKNIFTY','54,128.40','+0.21%']]),['India VIX',marketStatus()?.chain?(marketStatus()?.quotes?.['NSE:INDIAVIX-INDEX']?.ltp?fmt(marketStatus().quotes['NSE:INDIAVIX-INDEX'].ltp):marketStatus()?.chain?.vix?fmt(marketStatus().chain.vix):'—'):'12.84',quoteMove('vix')]].map(([n,p,c])=>`<div class="watch-row"><strong>${n}</strong><span>${p}</span><b class="${c.startsWith('+')?'positive':'negative'}">${c}</b></div>`).join('')}</section><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">PINNED CONTRACTS</span><h2>Options to compare</h2></div></div>${state.pinned.length?state.pinned.map(key=>{const [expiry,side,strike]=key.split('|'),q=toQuote(side,strike,expiry);return `<div class="watch-row"><strong>${fmt(Number(strike),0)} ${side}<small>${expiry}</small></strong><span>₹${fmt(q.ltp)}</span><button type="button" class="row-detail" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}">${icon('arrow',16)}</button></div>`}).join(''):'<div class="mini-empty">No contracts pinned yet. Open a contract detail to add one.</div>'}</section></div></div>`;
+  return `<div class="detail-page basic-page">${pageHeader('MARKET WATCH','Watchlist','A quick view of related indices and pinned option contracts.')}<div class="basic-grid"><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">INDICES · ${marketStatus()?.chain?'FYERS':'DEMO'}</span><h2>Related markets</h2></div></div>${[['NIFTY 50',fmt(SPOT),quoteMove('spot')],['NIFTY Futures',marketStatus()?.chain&&!marketStatus()?.quotes?.[marketStatus()?.futureSymbol]?'—':fmt(FUTURE),quoteMove('future')],...(marketStatus()?.chain?[]:[['BANKNIFTY','54,128.40','+0.21%']]),['India VIX',marketStatus()?.chain?(marketStatus()?.quotes?.['NSE:INDIAVIX-INDEX']?.ltp?fmt(marketStatus().quotes['NSE:INDIAVIX-INDEX'].ltp):marketStatus()?.chain?.vix?fmt(marketStatus().chain.vix):'—'):'12.84',quoteMove('vix')]].map(([n,p,c])=>`<div class="watch-row"><strong>${n}</strong><span>${p}</span><b class="${c.startsWith('+')?'positive':'negative'}">${c}</b></div>`).join('')}${watchIndexRows()}</section><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">PINNED CONTRACTS</span><h2>Options to compare</h2></div></div>${state.pinned.length?state.pinned.map(key=>{const [expiry,side,strike]=key.split('|'),q=toQuote(side,strike,expiry);return `<div class="watch-row"><strong>${fmt(Number(strike),0)} ${side}<small>${expiry}</small></strong><span>₹${fmt(q.ltp)}</span><button type="button" class="row-detail" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}">${icon('arrow',16)}</button></div>`}).join(''):'<div class="mini-empty">No contracts pinned yet. Open a contract detail to add one.</div>'}</section></div></div>`;
 }
 
 // Scroll positions of every scrolled element, keyed by tag/classes and position among matches.
@@ -770,6 +781,8 @@ function connectFeed(){
       const current=marketStatus();if(current){setLiveState({...current,mode:message.mode,market:message.market,error:message.error,lastTick:message.lastTick,activity:message.activity||current.activity});refreshStatusUi()}
     }else if(message.type==='activity'){
       const current=marketStatus();if(current){setLiveState({...current,activity:message.activity});refreshActivityUi()}
+    }else if(message.type==='indices'){
+      const current=marketStatus();if(current){setLiveState({...current,indices:message.indices});if(getRoute()==='/watchlist')render()}
     }else if(message.type==='breadth'){
       const current=marketStatus();if(current){setLiveState({...current,breadth:message.breadth});refreshBreadthUi()}
     }else if(message.type==='analysis'){

@@ -28,6 +28,7 @@ from fyers_apiv3.FyersWebsocket import data_ws
 
 from analytics import FUTURE_LOOKBACK_DAYS, _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20, session_strike_oi
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
+from indices import WATCH_INDICES, parse_index_quotes
 from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
 from market_session import CLOSE_MINUTE, OPEN_MINUTE, is_session_time, session_bounds
@@ -51,6 +52,7 @@ HISTORY_LOOKBACK_DAYS = 93
 HISTORY_CHUNK_DAYS = 30
 HISTORY_AUDIT_INTERVAL = 900
 BREADTH_INTERVAL = 900          # NIFTY 50 breadth: one refresh per clock quarter-hour from 09:15 IST
+INDEX_INTERVAL = 30             # Watchlist indices: one batched quotes call every 30 s while the market is open
 BREADTH_RETRY = 300             # a failed refresh retries within its quarter-hour after 5 minutes
 
 
@@ -289,6 +291,8 @@ class Collector:
                 (ROOT / "server" / "nifty50_seed.csv").read_text(encoding="utf-8-sig"))
         self.breadth_roster_date = (self.store.meta("nifty50_roster_date") or "") if roster_valid else ""
         self.breadth = json.loads(self.store.meta("nifty50_breadth") or "null")
+        self.indices = json.loads(self.store.meta("watch_indices") or "null")
+        self.indices_at = None
         self.breadth_last_attempt = -BREADTH_INTERVAL
         self.breadth_roster_attempt = -1800.0
 
@@ -380,6 +384,7 @@ class Collector:
         return {"mode": mode, "market": self.market, "lastTick": self.last_tick,
                 "activity": self.activity(),
                 "breadth": self.breadth,
+                "indices": getattr(self, "indices", None),
                 "chainAt": self.chain["observedAt"] if self.chain else None,
                 "error": self.error, "expiry": self.expiry,
                 "expiries": list(self.expiry_map) or ([self.chain["expiry"]] if self.chain else []),
@@ -612,7 +617,8 @@ class Collector:
         self.feed_tasks = [asyncio.create_task(self.chain_loop(generation)),
                            asyncio.create_task(self.market_loop(generation)),
                            asyncio.create_task(self.history_audit_loop(generation)),
-                           asyncio.create_task(self.breadth_loop(generation))]
+                           asyncio.create_task(self.breadth_loop(generation)),
+                           asyncio.create_task(self.index_loop(generation))]
         self.history_wakeup.set()
 
     # Market socket lifecycle --------------------------------------------------
@@ -1264,6 +1270,46 @@ class Collector:
             self.breadth_retry_at = time.monotonic() + BREADTH_RETRY
             LOG.info("breadth refresh deferred: %s", exc)
             return False
+
+    # Watchlist indices -------------------------------------------------------
+    # One batched REST quotes call (not the socket): no candles, no history, and an unknown
+    # symbol only blanks its own row. Every 30 s while the market is open; once a day otherwise.
+    def indices_due(self, now: float | None = None) -> bool:
+        now = _monotonic() if now is None else now
+        snapshot = getattr(self, "indices", None)
+        if not snapshot:
+            return True
+        if self.market == "open":
+            at = getattr(self, "indices_at", None)
+            return at is None or now - at >= INDEX_INTERVAL
+        today = datetime.now(IST).date()
+        return datetime.fromtimestamp(snapshot.get("observedAt") or 0, IST).date() != today
+
+    async def refresh_indices(self) -> bool:
+        if not self.fyers or not await self.gate.try_acquire_low_priority():
+            return False
+        try:
+            response = await asyncio.to_thread(self.fyers.quotes, {"symbols": ",".join(symbol for symbol, _ in WATCH_INDICES)})
+            if response.get("s") != "ok":
+                raise ValueError(response.get("message") or "FYERS index quotes unavailable")
+            snapshot = parse_index_quotes(response, int(time.time()))
+        except Exception as exc:
+            # Optional, like breadth: it never sets the collector's error.
+            LOG.info("watchlist index refresh deferred: %s", exc)
+            return False
+        if snapshot["missing"] and snapshot["missing"] != getattr(self, "indices_missing_logged", None):
+            self.indices_missing_logged = snapshot["missing"]
+            LOG.warning("FYERS returned no quote for watchlist indices: %s", ", ".join(snapshot["missing"]))
+        self.indices, self.indices_at = snapshot, _monotonic()
+        self.store.put_meta("watch_indices", json.dumps(snapshot))
+        await self.broadcast({"type": "indices", "indices": snapshot})
+        return True
+
+    async def index_loop(self, generation: int):
+        while self.fyers and generation == self.generation:
+            if self.indices_due():
+                await self.refresh_indices()
+            await asyncio.sleep(5)
 
     async def breadth_loop(self, generation: int):
         while self.fyers and generation == self.generation:

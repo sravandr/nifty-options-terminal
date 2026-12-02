@@ -139,6 +139,15 @@ class CollectTests(unittest.TestCase):
         self.assertNotIn(DAY - 1, [item["day"] for item in result])
         self.assertTrue(all(mp.is_weekday_day(day) for day in loaded))
 
+    def test_until_day_keeps_reading_back_past_the_count(self):
+        result = mp.collect_sessions(lambda day: {"day": day}, DAY, count=2, earliest_day=DAY - 60, until_day=DAY - 20)
+        self.assertGreater(len(result), 2)
+        self.assertLessEqual(result[0]["day"], DAY - 20)
+
+    def test_previous_month_bounds(self):
+        first, last, name = mp.previous_month(DAY)           # 2 Dec 2025 -> November 2025
+        self.assertEqual((str(mp.day_date(first)), str(mp.day_date(last)), name), ("2025-11-01", "2025-11-30", "Nov"))
+
     def test_stops_at_the_earliest_stored_day(self):
         result = mp.collect_sessions(lambda day: {"day": day}, DAY, count=50, earliest_day=DAY - 6)
         self.assertTrue(all(item["day"] >= DAY - 6 for item in result))

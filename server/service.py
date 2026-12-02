@@ -29,6 +29,7 @@ from fyers_apiv3.FyersWebsocket import data_ws
 from analytics import FUTURE_LOOKBACK_DAYS, _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20, session_strike_oi
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
 from indices import WATCH_INDICES, parse_index_quotes
+import market_profile as mp
 from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
 from market_session import CLOSE_MINUTE, OPEN_MINUTE, is_session_time, session_bounds
@@ -1496,6 +1497,86 @@ async def straddle(request):
     return json_response({**payload, "expiry": expiry, "observedAt": chain["observedAt"]})
 
 
+# Market profile ---------------------------------------------------------------
+PROFILE_ROWS = (5, 10, 20, 25)
+PROFILE_DAYS = (5, 7, 10)
+PROFILE_LOOKBACK = 20            # sessions read for untested POCs and poor highs/lows
+PROFILE_CACHE_SECONDS = 900      # a history audit can still fill a past minute; re-read completed days after this
+
+
+def profile_session(day: int, mode: str, row: int, candles: dict[str, list[dict]], live: bool) -> dict | None:
+    """One session's profile from its saved (and, today, pending) candles; None when there is no data."""
+    start = mp.session_open(day)
+    spot = [bar for bar in candles.get(SPOT, []) if is_session_time(bar["time"])]
+    contracts = {symbol: [bar for bar in candles.get(symbol, []) if is_session_time(bar["time"])] for symbol in mp.future_candidates(day)}
+    contract = mp.front_contract(contracts)
+    future = contracts.get(contract, []) if contract else []
+    if mode == "spot":
+        price, volume = spot, mp.shift_to_spot(future, spot)
+    else:
+        price, volume = future, future
+    if not price:
+        return None
+    return {**mp.build_day(price, volume, row, start), "day": day, "date": mp.day_date(day).isoformat(),
+            "start": start, "contract": contract, "live": live}
+
+
+async def market_profile(request):
+    """Split market profile: the last sessions (oldest first), key levels and the previous month's range."""
+    query = request.query
+    mode = query.get("mode", "spot")
+    try:
+        row, days = int(query.get("row", 10)), int(query.get("days", 7))
+        before = mp.day_number(datetime.strptime(query["before"], "%Y-%m-%d").date()) if query.get("before") else None
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Invalid profile request") from exc
+    if mode not in ("spot", "futures") or row not in PROFILE_ROWS or days not in PROFILE_DAYS:
+        raise web.HTTPBadRequest(text="Invalid profile request")
+    now = time.time()
+    today = (int(now) + mp.IST_OFFSET) // 86400
+    last_day = min(today, before - 1) if before is not None else today
+    session_seconds = (CLOSE_MINUTE - OPEN_MINUTE) * 60
+    store = collector.store
+    cache = collector.__dict__.setdefault("profile_cache", {})
+    first = await asyncio.to_thread(store.first_candle_time, SPOT)
+    if first is None:
+        return json_response({"mode": mode, "row": row, "days": days, "sessions": [], "levels": [], "month": None,
+                              "spot": None, "hasEarlier": False, "asOf": int(now)})
+    earliest = (int(first) + mp.IST_OFFSET) // 86400
+    # Today folds in minutes not saved yet (on the event loop); past sessions are read in a worker thread and cached.
+    today_session = None
+    today_open = mp.session_open(today)
+    if last_day == today and mp.is_weekday_day(today) and now >= today_open:
+        candles = await asyncio.to_thread(store.candles_between, [SPOT] + mp.future_candidates(today), today_open, today_open + session_seconds)
+        candles = {symbol: collector.overlay_pending(symbol, bars, today_open, today_open + session_seconds) for symbol, bars in candles.items()}
+        today_session = await asyncio.to_thread(profile_session, today, mode, row, candles, now < today_open + session_seconds + 600)
+    month_start, month_end, month_name = mp.previous_month(last_day)
+
+    def load(day):
+        if day == today:
+            return today_session
+        key = (mode, row, day)
+        hit = cache.get(key)
+        if hit and now - hit[0] < PROFILE_CACHE_SECONDS:
+            return hit[1]
+        start = mp.session_open(day)
+        session = profile_session(day, mode, row, store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_seconds), False)
+        cache[key] = (now, session)
+        return session
+
+    sessions = await asyncio.to_thread(mp.collect_sessions, load, last_day, max(days, PROFILE_LOOKBACK), earliest, month_start)
+    previous_contract = None
+    for session in sessions:
+        session["rollover"] = previous_contract is not None and session["contract"] is not None and session["contract"] != previous_contract
+        previous_contract = session["contract"] or previous_contract
+    in_month = [session for session in sessions if month_start <= session["day"] <= month_end]
+    month = {"label": month_name, "high": max(item["high"] for item in in_month), "low": min(item["low"] for item in in_month)} if in_month else None
+    shown = sessions[-days:]
+    spot = shown[-1]["close"] if shown else None
+    levels = mp.key_levels(sessions[-PROFILE_LOOKBACK:], row, spot, month)
+    return json_response({"mode": mode, "row": row, "days": days, "sessions": shown, "levels": levels, "month": month,
+                          "spot": spot, "hasEarlier": bool(shown) and shown[0]["day"] > earliest, "asOf": int(now)})
+
 async def chain_session(request):
     """Straddle, expected move, ATM IV, PCR and max pain through the latest session."""
     expiry = request.query.get("expiry", "")
@@ -1763,6 +1844,7 @@ def make_app():
     app.router.add_get("/api/chain-session", chain_session)
     app.router.add_get("/api/tape", tape)
     app.router.add_get("/api/straddle", straddle)
+    app.router.add_get("/api/profile", market_profile)
     app.router.add_get("/api/news", news)
     app.router.add_post("/api/selection", select_expiry)
     app.router.add_post("/api/watch", watch_contract)

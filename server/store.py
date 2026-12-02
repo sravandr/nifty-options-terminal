@@ -281,6 +281,12 @@ class Store:
         with self.connect() as db:
             return [row[0] for row in db.execute("SELECT DISTINCT expiry FROM chain_summary")]
 
+    def first_candle_time(self, symbol: str):
+        """Time of the oldest saved candle for `symbol` (the primary key makes this an index lookup)."""
+        with self.connect() as db:
+            row = db.execute("SELECT MIN(time) FROM candles WHERE symbol=?", (symbol,)).fetchone()
+        return row[0] if row else None
+
     def candles_between(self, symbols: list[str], start: int, end: int) -> dict[str, list[dict]]:
         with self.connect() as db:
             result = {}

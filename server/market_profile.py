@@ -30,6 +30,17 @@ def day_date(day: int) -> date:
     return date(1970, 1, 1) + timedelta(days=day)
 
 
+def day_number(when: date) -> int:
+    return (when - date(1970, 1, 1)).days
+
+
+def previous_month(day: int) -> tuple[int, int, str]:
+    """(first day, last day, short name) of the calendar month before the one containing `day`."""
+    first_this = day_date(day).replace(day=1)
+    last = first_this - timedelta(days=1)
+    return day_number(last.replace(day=1)), day_number(last), last.strftime("%b")
+
+
 def is_weekday_day(day: int) -> bool:
     return day_date(day).weekday() < 5
 
@@ -160,10 +171,13 @@ def build_day(price_bars: list[dict], volume_bars: list[dict], row: int, start: 
     }
 
 
-def collect_sessions(load_day, last_day: int, count: int, earliest_day: int) -> list[dict]:
-    """Up to `count` sessions ending on `last_day`, oldest first. `load_day(day)` returns a session or None (holiday)."""
+def collect_sessions(load_day, last_day: int, count: int, earliest_day: int, until_day: int | None = None) -> list[dict]:
+    """Sessions ending on `last_day`, oldest first: at least `count` of them, and back to `until_day` when given.
+
+    `load_day(day)` returns a session or None (a holiday or a day without data). Nothing before `earliest_day` is read.
+    """
     sessions, day = [], last_day
-    while len(sessions) < count and day >= earliest_day:
+    while (len(sessions) < count or (until_day is not None and day >= until_day)) and day >= earliest_day:
         if is_weekday_day(day):
             session = load_day(day)
             if session is not None:

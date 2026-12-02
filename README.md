@@ -110,6 +110,20 @@ VWAP uses HLC3 × traded volume from the loaded 1-minute candles and resets each
 
 The pure calculation registry in `dist/indicators.js` defines labels, input constraints and series for each overlay; `dist/indicator-settings.js` provides controls and per-chart persistence. Future overlays can be added to the registry and reused by the existing canvas renderer. Formula references: [Bollinger Bands](https://www.tradingview.com/support/solutions/43000501840-bollinger-bands-bb/) and [Supertrend](https://www.tradingview.com/support/solutions/43000634738-supertrend/).
 
+## Market Profile
+
+The **Market Profile** page draws a split profile of the latest sessions side by side on one shared price axis, so a level from last week lines up with today.
+
+- **Letters (TPO):** one letter per half-hour period that traded at a price row: A = 09:15–09:45 … M = 15:15–15:40 (M includes the closing session). Each row is labelled by its lower bound, so row 25,750 covers 25,750–25,759.99.
+- **Value area and POC:** the shaded box holds 70% of the TPOs, grown from the POC by adding the larger of the next two rows above or below. The highlighted row is the TPO POC. The left bars are futures volume at price; the orange bar is the volume POC.
+- **Structure:** green bars at a column edge are tails (two or more single-letter rows at the high or low); purple bands are single prints inside the range; "poor high"/"poor low" mark a flat extreme with two or more letters. Small markers show the open (left) and close (right). The blue line is that session's VWAP from futures.
+- **Lines across the chart:** previous day high/low, the previous calendar month's high/low (when in view) and the latest price.
+- **Spot / Futures toggle:** *Spot* draws letters from NIFTY spot and moves futures volume and VWAP onto spot prices by each minute's basis (futures close − spot close), so levels line up with strikes, GEX and OI walls. *Futures* draws everything in front-month futures prices; the front month is the contract that traded the most that day, and the day it changes is marked "ROLL", where prices step by the calendar spread. The index has no traded volume of its own, so volume always comes from futures.
+- **Settings:** row size (5/10/20/25 points, default 10) and sessions drawn (5/7/10, default 7) are in **Chart settings**. − / + / Fit change the zoom; below 9 px per row the letters become blocks. ◀ Earlier / Later ▶ / Latest page through older sessions, back to the first saved day.
+- **Profile levels table:** the latest session's POC, value area and initial balance (first hour); the previous day's high, low, POC and value area; naked POCs (earlier POCs no later session traded through) and poor highs/lows not yet taken out, from the last 20 sessions; recent single prints; and the previous month's range, each with its distance from the latest close.
+
+**Performance:** `/api/profile` reads saved 1-minute candles only (no FYERS calls, nothing per tick). Completed sessions are cached for 15 minutes per mode and row size; today is re-read with its unsaved minutes. The page refreshes once a minute while it is open on a live market. A first load reads about 45 sessions in a worker thread (about 0.3 s); later loads take about 20 ms.
+
 ## Strategies: setups, signal log and journal
 
 The **Strategies** page has three parts: live setup checklists, a forward-test log of every signal, and a trade journal. The sidebar's Strategies icon shows a green count when setups are Ready.

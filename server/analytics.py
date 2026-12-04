@@ -626,12 +626,15 @@ def _lite(chain: dict) -> dict:
 
 
 def _profile_base(lite: dict | None, atm, strikes: int = 25) -> dict | None:
-    """OI and volume per strike near ATM, for the spot-chart profile's change markers."""
+    """Per strike near ATM: [ceOi, peOi, ceVolume, peVolume, ceLtp, peLtp].
+
+    Used for the spot-chart profile's change markers and the Analytics OI change and build-up tags.
+    """
     if not lite or atm is None:
         return None
-    return {"t": lite["t"], "rows": {str(strike): [values[0], values[1],
-                                                    values[6] if len(values) > 6 else None,
-                                                    values[7] if len(values) > 7 else None]
+    pick = lambda values, index: values[index] if len(values) > index else None
+    return {"t": lite["t"], "rows": {str(strike): [values[0], values[1], pick(values, 6), pick(values, 7),
+                                                    pick(values, 4), pick(values, 5)]
                                      for strike, values in lite["rows"].items()
                                      if abs(strike - atm) <= strikes * 50}}
 

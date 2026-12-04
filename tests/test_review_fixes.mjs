@@ -223,7 +223,7 @@ test('OI shading and change bars scale to the largest value on screen, not a dem
   assert.ok(Math.min(...heats) < .05, `smallest heat ${Math.min(...heats)}`);   // 1M of 7M
   assert.match(root.innerHTML, />70\.0L</);                  // 7,000,000, not "7000.0K"
   location.hash = '#/analytics'; events.get('hashchange')();
-  const widths = [...root.innerHTML.matchAll(/oi-bar-left"><span style="width:([\d.]+)%/g)].map(match => Number(match[1]));
+  const widths = [...root.innerHTML.matchAll(/oi-bar-left"><span(?: class="cut")? style="width:([\d.]+)%/g)].map(match => Number(match[1]));
   assert.equal(widths.length, 7);
   assert.equal(Math.max(...widths), 100);
   assert.ok(widths.filter(width => width === 100).length <= 2, `widths ${widths}`);   // only the largest change fills the bar

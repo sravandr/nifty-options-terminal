@@ -16,11 +16,11 @@ export function buildUp(quote) {
 }
 
 /** values: also state the premium and OI changes in the tooltip (used where the chain row is not on screen). */
-export function buildUpTag(quote, { values = false } = {}) {
+export function buildUpTag(quote, { values = false, since = 'the previous close' } = {}) {
   const code = buildUp(quote);
   if (!code) return '';
   const [label, detail] = LABELS[code];
   const price = Number(quote.ltpChange), oi = Number(quote.oiChange);
   const numbers = values ? ` (premium ${price > 0 ? '+' : '−'}${Math.abs(price).toFixed(2)}, OI ${oi > 0 ? '+' : ''}${compactAmount(oi)})` : '';
-  return ` <small class="build-up ${code.toLowerCase()}" title="${label}: ${detail} versus the previous close${numbers} (chain snapshot).">${code}</small>`;
+  return ` <small class="build-up ${code.toLowerCase()}" title="${label}: ${detail} versus ${since}${numbers} (chain snapshot).">${code}</small>`;
 }

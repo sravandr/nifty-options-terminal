@@ -188,3 +188,6 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.4}#app{
 /* Analytics: time axis under NIFTY vs premiums; OI change baseline toggle */
 .time-axis{position:relative;height:18px;margin:2px 0 6px;color:var(--muted);font-size:10px}.time-axis span{position:absolute;top:2px;transform:translateX(-50%);white-space:nowrap}.time-axis span:first-child{transform:translateX(-30%)}
 .oi-base-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+/* OI change bars: a cut (negative change) is hatched and outlined, an add is solid */
+.oi-bar-left span.cut,.oi-bar-right span.cut{opacity:.9;box-sizing:border-box;border:1px solid currentColor;background:repeating-linear-gradient(135deg,currentColor 0 2px,transparent 2px 5px)}
+.oi-bar-left span.cut{color:var(--green)}.oi-bar-right span.cut{color:var(--red)}

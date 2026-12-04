@@ -13,8 +13,9 @@ const chain = {
   expiry: 'E1', observedAt: at(10, 57), spot: 25790, atm: 25800,
   rows: strikes.map(strike => ({ strike, ce: leg('CE', strike), pe: leg('PE', strike) })),
   gex: { levels: [], profile: [] }, analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' },
-  // OI at the previous snapshot (10:54): CE 20,000 lower, PE 15,000 higher than now.
-  intraday: { bases: { prev: { t: at(10, 54), rows: Object.fromEntries(strikes.map(strike => [String(strike), [3_000_000 + strike - 20_000, 3_000_000 + strike + 15_000, 5, 5]])) } } },
+  // The previous snapshot (10:54): CE OI 20,000 lower at ₹95, PE OI 15,000 higher at ₹104 (both now ₹100).
+  // Rows are [ceOi, peOi, ceVolume, peVolume, ceLtp, peLtp].
+  intraday: { bases: { prev: { t: at(10, 54), rows: Object.fromEntries(strikes.map(strike => [String(strike), [3_000_000 + strike - 20_000, 3_000_000 + strike + 15_000, 5, 5, 95, 104]])) } } },
 };
 const feed = { mode: 'live', market: 'open', chain, chains: { E1: chain }, expiry: 'E1', expiries: ['E1'], quotes: {}, futureSymbol: 'F', trends: {} };
 
@@ -43,14 +44,22 @@ test('OI change by strike: since the open by default, the previous snapshot on r
   let card = oiCard(root.innerHTML);
   assert.match(card, /data-action="oi-change-base" data-value="open"[^>]*aria-pressed="true"/);
   assert.equal((card.match(new RegExp(`<b>${compactAmount(400_000)}`, 'g')) || []).length, 10);      // FYERS oich, both sides
-  assert.match(card, /class="build-up/);                                                            // build-up tags read since the close
+  assert.equal((card.match(/class="build-up lb"/g) || []).length, 10);                              // FYERS: premium +2, OI +4L
+  assert.match(card, /versus the previous close/);
+  assert.doesNotMatch(card, /<span class="cut"/);                                                   // no cuts since the close
   assert.match(card, /since the previous session's close/i);
   click('oi-change-base', 'prev');
   card = oiCard(root.innerHTML);
   assert.match(card, /data-action="oi-change-base" data-value="prev"[^>]*aria-pressed="true"/);
-  assert.equal((card.match(new RegExp(`<b>${compactAmount(20_000)}</b>`, 'g')) || []).length, 5);      // CE +20K
-  assert.equal((card.match(new RegExp(`<b>${compactAmount(-15_000)}</b>`, 'g')) || []).length, 5);     // PE −15K
-  assert.doesNotMatch(card, /class="build-up/);                                                     // tags would mix two baselines
+  assert.equal((card.match(new RegExp(`<b>${compactAmount(20_000)}[ <]`, 'g')) || []).length, 5);       // CE +20K
+  assert.equal((card.match(new RegExp(`<b>${compactAmount(-15_000)}[ <]`, 'g')) || []).length, 5);      // PE −15K
+  // Tags read the same baseline as the numbers: CE premium +5 with OI added = LB; PE premium −4 with OI cut = LU.
+  assert.equal((card.match(/class="build-up lb"/g) || []).length, 5);
+  assert.equal((card.match(/class="build-up lu"/g) || []).length, 5);
+  assert.match(card, /title="Long build-up:[^"]*versus the previous snapshot at 10:54/);
+  assert.doesNotMatch(card, /versus the previous close/);
+  // Cuts are drawn differently from adds: the five PE bars.
+  assert.equal((card.match(/<span class="cut"/g) || []).length, 5);
   assert.match(card, /previous snapshot at 10:54/);
   await new Promise(resolve => setTimeout(resolve, 350));                                          // layout is saved after 300 ms
   assert.match(stored.get('terminal-layout-v1'), /"oiChangeBase":"prev"/);
@@ -67,6 +76,21 @@ test('without a previous snapshot the change is shown as unavailable, not as zer
   const card = oiCard(root.innerHTML);
   assert.match(card, /No previous snapshot yet/);
   assert.equal((card.match(/<b>—<\/b>/g) || []).length, 10);
+  feed.chain = { ...feed.chain, intraday: original };
+  feed.chains = { E1: feed.chain };
+});
+
+test('a saved baseline without premiums still shows the OI change, without tags', async () => {
+  const stored = new Map([['terminal-layout-v1', JSON.stringify({ oiChangeBase: 'prev' })]]);
+  const original = feed.chain.intraday;
+  feed.chain = { ...feed.chain, intraday: { bases: { prev: { t: at(10, 54), rows: Object.fromEntries(strikes.map(strike => [String(strike), [3_000_000 + strike - 20_000, 3_000_000 + strike + 15_000, 5, 5]])) } } } };
+  feed.chains = { E1: feed.chain };
+  const { root } = page(stored);
+  await import('../dist/app.js?oi-base-no-premium-test');
+  await settle();
+  const card = oiCard(root.innerHTML);
+  assert.equal((card.match(new RegExp(`<b>${compactAmount(20_000)}</b>`, 'g')) || []).length, 5);
+  assert.doesNotMatch(card, /class="build-up/);
   feed.chain = { ...feed.chain, intraday: original };
   feed.chains = { E1: feed.chain };
 });

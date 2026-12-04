@@ -123,3 +123,40 @@ test('the page loads, switches mode, changes settings and pages back', async () 
   click('profile-zoom', { value: '1' });
   assert.ok(Number(root.innerHTML.match(/class="mp-zoom-value">(\d+)/)[1]) > Number(zoom));
 });
+
+test('a composite spans its sessions\' columns; split parts get their own labelled columns', () => {
+  const [d1, d2, d3] = data.sessions;
+  const composite = { ...d1, kind: 'composite', span: 2, dates: [d1.date, d2.date], date: d1.date, dateEnd: d2.date, starts: [d1.start, d2.start],
+    rows: [{ price: 25040, tpo: 'ABCDEABCDE', volume: 500 }, { price: 25030, tpo: 'ABAB', volume: 100 }], ibHigh: null, ibLow: null,
+    vwap: [[d1.start, 25020], [d2.start, 25030]] };
+  const svg = profileChart({ ...data, entries: [composite, { ...d3, kind: 'part', part: 'A–F', span: 1, live: false }, { ...d3, kind: 'part', part: 'G–M', span: 1, live: true }] },
+    { width: 1400, rowPx: 12 });
+  const groups = [...svg.matchAll(/<g class="mp-day" data-index="(\d)" data-key="([^"]+)" data-kind="(\w+)"[^>]*data-x0="([\d.]+)" data-w="([\d.]+)"/g)]
+    .map(([, index, key, kind, x0, w]) => ({ index: +index, key, kind, x0: +x0, w: +w }));
+  assert.deepEqual(groups.map(g => [g.kind, g.key]), [['composite', '2026-12-01,2026-12-02'], ['part', '2026-12-03'], ['part', '2026-12-03']]);
+  assert.ok(Math.abs(groups[0].w - 2 * groups[1].w) < .2);                        // two sessions wide
+  assert.ok(Math.abs(groups[1].x0 - groups[0].w) < .2);
+  assert.ok(texts(svg).includes('12-01 → 12-02 · 2 days'));
+  assert.ok(texts(svg).includes('12-03 A–F'));
+  assert.ok(texts(svg).includes('12-03 G–M LIVE'));
+  assert.ok(texts(svg).includes('TPOs: 14'));                                      // 10 + 4 letters in the composite
+  assert.match(svg, /<title>VWAP anchored at the first merged session<\/title>/);
+});
+
+test('every profile shows its TPO count', () => {
+  const svg = profileChart(data, { width: 1400, rowPx: 12 });
+  assert.equal(texts(svg).filter(t => t === 'TPOs: 15').length, 3);               // 3 + 3 + 5 + 3 + 1 per fixture session
+});
+
+test('split view places each letter in its half-hour column', () => {
+  const day = { ...data.sessions[2], rows: [{ price: 25120, tpo: 'AE', volume: 10 }, { price: 25110, tpo: 'ABCDE', volume: 10 }] };
+  const packed = profileChart({ ...data, sessions: [data.sessions[0], day] }, { width: 1400, rowPx: 12 });
+  const spread = profileChart({ ...data, sessions: [data.sessions[0], day] }, { width: 1400, rowPx: 12, splitView: new Set([day.date]) });
+  assert.ok(texts(packed).includes('AE'));
+  assert.ok(texts(spread).includes('A   E'));
+  assert.match(spread, /data-key="2026-12-03"[^>]*data-spread="1"/);
+  assert.match(spread, /data-key="2026-12-01"[^>]*data-spread="0"/);
+  // Blocks keep the columns too: one block per letter.
+  const blocks = profileChart({ ...data, sessions: [data.sessions[0], day] }, { width: 1400, rowPx: 6, splitView: new Set([day.date]) });
+  assert.equal((blocks.match(/class="mp-block[^"]*" x="[\d.]+" data-price="25120"/g) || []).length, 2);
+});

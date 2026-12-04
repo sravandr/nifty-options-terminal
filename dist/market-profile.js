@@ -29,14 +29,27 @@ export function fitRowPx(data, height) {
   return [...PROFILE_ZOOMS].reverse().find(px => px * rows <= room) ?? PROFILE_ZOOMS[0];
 }
 
-export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx} = {}) {
-  const sessions = data?.sessions || [];
+/** The key a layout uses for an entry: its date, or its dates joined for a composite. */
+export const entryKey = entry => entry.kind === 'composite' ? entry.dates.join(',') : entry.date;
+const entryLabel = entry => entry.kind === 'composite' ? `${entry.date.slice(5)} → ${entry.dateEnd.slice(5)} · ${entry.span} days`
+  : `${entry.date.slice(5)}${entry.kind === 'part' ? ` ${entry.part}` : ''}${entry.live ? ' LIVE' : ''}`;
+
+/** Letters of a row placed in their half-hour columns (A first), with spaces where a period did not trade there. */
+function spreadLetters(tpo) {
+  const slots = Array(13).fill(' ');
+  for (const letter of tpo) slots['ABCDEFGHIJKLM'.indexOf(letter)] = letter;
+  return slots.join('').replace(/\s+$/, '');
+}
+
+export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx, splitView = new Set()} = {}) {
+  const sessions = data?.sessions || [], entries = data?.entries?.length ? data.entries : sessions;
   if (!sessions.length) return '';
   const row = data.row, {top, bottom, rows} = bounds(data), heads = [];
-  const total = Math.max(Math.round(width), sessions.length * MIN_COL + AXIS);
-  const colW = (total - AXIS) / sessions.length, height = HEADER + rows * rowPx + FOOT;
+  const slots = entries.reduce((sum, entry) => sum + (entry.span || 1), 0);
+  const total = Math.max(Math.round(width), slots * MIN_COL + AXIS);
+  const colW = (total - AXIS) / slots, height = HEADER + rows * rowPx + FOOT;
   const y = price => HEADER + (top - price) / row * rowPx;
-  const letters = rowPx >= LETTER_ROWS, font = Math.min(11, rowPx - 1), charW = letters ? font * .62 : Math.max(2, Math.min(6, (colW * .62) / 13));
+  const letters = rowPx >= LETTER_ROWS, font = Math.min(11, rowPx - 1), baseCharW = letters ? font * .62 : Math.max(2, Math.min(6, (colW * .62) / 13));
   const volW = colW * .26, parts = [];
   // Axis grid: a label at least every 36 px, on round prices.
   const step = Math.max(1, Math.ceil(36 / rowPx));
@@ -44,44 +57,57 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
     if (Math.round((price - bottom) / row) % step) continue;
     parts.push(`<line class="mp-grid" x1="0" x2="${total - AXIS}" y1="${f1(y(price))}" y2="${f1(y(price))}"/><text class="mp-axis" x="${total - AXIS + 6}" y="${f1(y(price) + 3.5)}">${num(price)}</text>`);
   }
-  sessions.forEach((session, index) => {
-    const x0 = index * colW, letterX = x0 + volW + 8, out = [];
+  let slot = 0;
+  entries.forEach((session, index) => {
+    const span = session.span || 1, x0 = slot * colW, w = span * colW, letterX = x0 + volW + 8, out = [];
+    slot += span;
+    const composite = session.kind === 'composite', spread = !composite && splitView.has(entryKey(session));
+    // A composite's rows hold every merged session's letters: shrink them to fit its wider column, or draw blocks.
+    const longest = Math.max(1, ...session.rows.map(item => item.tpo.length));
+    const charW = composite ? Math.min(baseCharW, (w - volW - 30) / longest) : baseCharW;
+    const asLetters = letters && charW >= font * .5, areaW = (composite ? longest : 13) * charW;
     const maxVol = Math.max(0, ...session.rows.map(item => item.volume || 0));
-    const header = `${session.date.slice(5)}${session.live ? ' LIVE' : ''}`;
+    const tpoCount = session.rows.reduce((sum, item) => sum + item.tpo.length, 0);
     out.push(`<line class="mp-sep" x1="${f1(x0)}" x2="${f1(x0)}" y1="0" y2="${height}"/>`);
-    heads.push(`<line class="mp-sep" x1="${f1(x0)}" x2="${f1(x0)}" y1="0" y2="${HEAD_H}"/><text class="mp-date${session.live ? ' live' : ''}" x="${f1(x0 + 8)}" y="15">${esc(header)}</text>`);
-    if (data.mode === 'futures' && session.rollover) heads.push(`<text class="mp-roll" x="${f1(x0 + colW - 6)}" y="15" text-anchor="end">ROLL → ${esc((session.contract || '').slice(-6, -3))}</text>`);
+    heads.push(`<line class="mp-sep" x1="${f1(x0)}" x2="${f1(x0)}" y1="0" y2="${HEAD_H}"/><text class="mp-date${session.live ? ' live' : ''}${composite ? ' composite' : ''}" x="${f1(x0 + 8)}" y="15">${esc(entryLabel(session))}</text>`);
+    if (data.mode === 'futures' && session.rollover) heads.push(`<text class="mp-roll" x="${f1(x0 + w - 6)}" y="15" text-anchor="end">ROLL → ${esc((session.contract || '').slice(-6, -3))}</text>`);
     if (finite(session.vah) && finite(session.val)) {
-      out.push(`<rect class="mp-va" x="${f1(letterX - 3)}" y="${f1(y(session.vah + row))}" width="${f1(13 * charW + 6)}" height="${f1(y(session.val) - y(session.vah + row))}"/>`);
+      out.push(`<rect class="mp-va" x="${f1(letterX - 3)}" y="${f1(y(session.vah + row))}" width="${f1(areaW + 6)}" height="${f1(y(session.val) - y(session.vah + row))}"/>`);
     }
-    if (finite(session.poc)) out.push(`<rect class="mp-poc-row" x="${f1(letterX - 3)}" y="${f1(y(session.poc + row))}" width="${f1(13 * charW + 6)}" height="${rowPx}"/>`);
+    if (finite(session.poc)) out.push(`<rect class="mp-poc-row" x="${f1(letterX - 3)}" y="${f1(y(session.poc + row))}" width="${f1(areaW + 6)}" height="${rowPx}"/>`);
     for (const item of session.rows) {
       const top_ = y(item.price + row), inVa = item.price >= session.val && item.price <= session.vah, poc = item.price === session.poc;
       if (maxVol > 0 && item.volume > 0) {
         out.push(`<rect class="mp-vol${item.price === session.vpoc ? ' vpoc' : ''}" x="${f1(x0 + 4)}" y="${f1(top_ + .5)}" width="${f1(Math.max(1, item.volume / maxVol * (volW - 4)))}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
       }
-      const cls = `${inVa ? ' va' : ''}${poc ? ' poc' : ''}`;
-      if (letters) out.push(`<text class="mp-tpo${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(y(item.price) - (rowPx - font) / 2 - 1)}" font-size="${font}" textLength="${f1(item.tpo.length * charW)}">${esc(item.tpo)}</text>`);
-      else out.push(`<rect class="mp-block${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(top_ + .5)}" width="${f1(item.tpo.length * charW)}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
+      const cls = `${inVa ? ' va' : ''}${poc ? ' poc' : ''}`, text = spread ? spreadLetters(item.tpo) : item.tpo;
+      if (asLetters) out.push(`<text class="mp-tpo${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(y(item.price) - (rowPx - font) / 2 - 1)}" font-size="${font}" textLength="${f1(text.length * charW)}"${spread ? ' xml:space="preserve"' : ''}>${esc(text)}</text>`);
+      else if (spread) {
+        for (const letter of item.tpo) out.push(`<rect class="mp-block${cls}" x="${f1(letterX + 'ABCDEFGHIJKLM'.indexOf(letter) * charW)}" data-price="${item.price}" y="${f1(top_ + .5)}" width="${f1(Math.max(1, charW - .5))}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
+      } else out.push(`<rect class="mp-block${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(top_ + .5)}" width="${f1(item.tpo.length * charW)}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
     }
     for (const tail of session.tails || []) {
       out.push(`<line class="mp-tail" x1="${f1(letterX - 5)}" x2="${f1(letterX - 5)}" y1="${f1(y(tail.to + row))}" y2="${f1(y(tail.from))}"><title>${tail.side === 'high' ? 'Selling' : 'Buying'} tail</title></line>`);
     }
     for (const zone of session.singles || []) {
-      out.push(`<rect class="mp-single" x="${f1(letterX - 3)}" y="${f1(y(zone.to + row))}" width="${f1(13 * charW + 6)}" height="${f1(y(zone.from) - y(zone.to + row))}"><title>Single prints ${num(zone.from)}–${num(zone.to + row)}</title></rect>`);
+      out.push(`<rect class="mp-single" x="${f1(letterX - 3)}" y="${f1(y(zone.to + row))}" width="${f1(areaW + 6)}" height="${f1(y(zone.from) - y(zone.to + row))}"><title>Single prints ${num(zone.from)}–${num(zone.to + row)}</title></rect>`);
     }
-    // Poor extremes: labelled just right of that row's letters, inside the day's column.
-    const after = item => Math.min(letterX + (item?.tpo.length || 0) * charW + 14, x0 + colW - 44);
+    // Poor extremes: labelled just right of that row's letters, inside the column.
+    const after = item => Math.min(letterX + ((spread ? spreadLetters(item?.tpo || '') : item?.tpo) || '').length * charW + 14, x0 + w - 44);
     if (session.poor?.high) out.push(`<text class="mp-poor" x="${f1(after(session.rows[0]))}" y="${f1(y(session.rows[0].price) - (rowPx - 9) / 2 - 1)}">poor high</text>`);
     if (session.poor?.low) out.push(`<text class="mp-poor" x="${f1(after(session.rows.at(-1)))}" y="${f1(y(session.rows.at(-1).price) - (rowPx - 9) / 2 - 1)}">poor low</text>`);
+    // TPO count above the profile.
+    out.push(`<text class="mp-count" x="${f1(letterX)}" y="${f1(Math.max(HEADER + 8, y(session.rows[0].price + row) - 4))}">TPOs: ${tpoCount}</text>`);
     // Open and close: small markers left and right of the letters.
     out.push(`<path class="mp-open" d="M${f1(letterX - 10)} ${f1(y(session.open) - 3)}l4 3-4 3z"><title>Open ${num(session.open, 2)}</title></path>`);
-    out.push(`<path class="mp-close" d="M${f1(letterX + 13 * charW + 10)} ${f1(y(session.close) - 3)}l-4 3 4 3z"><title>Close ${num(session.close, 2)}</title></path>`);
+    out.push(`<path class="mp-close" d="M${f1(letterX + areaW + 10)} ${f1(y(session.close) - 3)}l-4 3 4 3z"><title>Close ${num(session.close, 2)}</title></path>`);
     if (session.vwap?.length > 1) {
-      const points = session.vwap.map(([time, value]) => `${f1(x0 + (time - session.start) / SESSION_SECONDS * colW)},${f1(y(value))}`).join(' ');
-      out.push(`<polyline class="mp-vwap" points="${points}"><title>VWAP</title></polyline>`);
+      // A composite's VWAP runs on across its sessions: each point sits in its own session's slice of the column.
+      const starts = session.starts || [session.start];
+      const xOf = time => { let k = starts.length - 1; while (k > 0 && time < starts[k]) k--; return x0 + (k + (time - starts[k]) / SESSION_SECONDS) * colW; };
+      out.push(`<polyline class="mp-vwap" points="${session.vwap.map(([time, value]) => `${f1(xOf(time))},${f1(y(value))}`).join(' ')}"><title>${composite ? 'VWAP anchored at the first merged session' : 'VWAP'}</title></polyline>`);
     }
-    parts.push(`<g class="mp-day" data-date="${esc(session.date)}">${out.join('')}</g>`);
+    parts.push(`<g class="mp-day" data-index="${index}" data-key="${esc(entryKey(session))}" data-kind="${esc(session.kind || 'day')}" data-date="${esc(session.date)}" data-x0="${f1(x0)}" data-w="${f1(w)}" data-letter-x="${f1(letterX)}" data-char-w="${charW.toFixed(3)}" data-spread="${spread ? 1 : 0}">${out.join('')}</g>`);
   });
   // Lines across every session: previous day's high and low, the previous month's range, and spot.
   const line = (cls, price, label) => {
@@ -97,7 +123,7 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
   }
   // Dates sit in their own strip that stays in view while the prices scroll.
   const head = `<svg class="mp-head" width="${total}" height="${HEAD_H}" viewBox="0 0 ${total} ${HEAD_H}" aria-hidden="true">${heads.join('')}</svg>`;
-  return `${head}<svg class="mp-chart" width="${total}" height="${Math.round(height)}" viewBox="0 0 ${total} ${Math.round(height)}" role="img" aria-label="Market profile, ${sessions.length} sessions">${parts.join('')}</svg>`;
+  return `${head}<svg class="mp-chart" width="${total}" height="${Math.round(height)}" viewBox="0 0 ${total} ${Math.round(height)}" data-top="${top}" data-row="${row}" data-row-px="${rowPx}" data-header="${HEADER}" role="img" aria-label="Market profile, ${sessions.length} sessions">${parts.join('')}</svg>`;
 }
 
 /** Spot's vertical position in the chart, for scrolling it into view. */

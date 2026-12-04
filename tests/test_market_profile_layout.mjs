@@ -114,6 +114,9 @@ test('the menu heading shows the row\'s TPO count', () => {
   assert.match(html, /25,070 · TPO: 5 · D/);
   assert.match(html, /data-value="split-at" data-letter="D"/);
   assert.match(html, /data-value="reset-layout" disabled/);
+  // Only an unavailable item explains itself on hover.
+  assert.doesNotMatch(html, /data-value="merge-left"[^>]*title=/);
+  assert.match(profileMenuHtml({ x: 0, y: 0, hit: { entry: sessions[0], price: 25000, tpo: 'A', letter: 'A' }, items: profileMenuItems({ entries: sessions, index: 0, layout: layout(), mode: 'spot', letter: 'A' }) }), /data-value="merge-left" disabled title="No profile to the left"/);
 });
 
 test('the page: right-click opens the menu; merge and split go to the server and are remembered; letter columns redraw only', async () => {

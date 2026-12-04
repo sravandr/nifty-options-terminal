@@ -267,6 +267,6 @@ export function profileMenuHtml(menu) {
   if (!menu) return '';
   const {x, y, hit, items} = menu;
   const head = `<div class="mp-menu-head"><b>${esc(entryLabel(hit.entry))}</b><span>${num(hit.price)} · TPO: ${hit.tpo.length}${hit.letter ? ` · ${hit.letter}` : ''}</span></div>`;
-  const buttons = items.map(item => `<button type="button" role="menuitem" data-action="profile-menu" data-value="${item.action}"${item.letter ? ` data-letter="${item.letter}"` : ''}${item.disabled ? ' disabled' : ''}${item.title ? ` title="${esc(item.title)}"` : ''}>${esc(item.label)}</button>`);
+  const buttons = items.map(item => `<button type="button" role="menuitem" data-action="profile-menu" data-value="${item.action}"${item.letter ? ` data-letter="${item.letter}"` : ''}${item.disabled ? ` disabled${item.title ? ` title="${esc(item.title)}"` : ''}` : ''}>${esc(item.label)}</button>`);
   return `<div class="mp-menu" role="menu" style="left:${Math.round(x)}px;top:${Math.round(y)}px">${head}${buttons.join('')}</div>`;
 }

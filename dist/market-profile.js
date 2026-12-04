@@ -143,7 +143,7 @@ export function profileLevelsTable(levels, {spot} = {}) {
   return rows.length ? `<table class="levels-table mp-levels"><thead><tr><th>PRICE</th><th>LEVEL</th><th>TYPE</th><th>VS SPOT</th></tr></thead><tbody>${rows.join('')}</tbody></table>` : '<div class="mini-empty">No levels yet.</div>';
 }
 
-export function renderProfilePage({header, data, error, loading, prefs, width, rowPx, expanded = false, expandButton = '', live = true, paged = false}) {
+export function renderProfilePage({header, data, error, loading, prefs, width, rowPx, expanded = false, expandButton = '', live = true, paged = false, layout = EMPTY_LAYOUT, menu = null}) {
   const modeButton = (value, label) => `<button type="button" class="${prefs.mode === value ? 'active' : ''}" data-action="profile-mode" data-value="${value}" aria-pressed="${prefs.mode === value}">${label}</button>`;
   const tools = `<div class="mp-tools"><div class="segmented mp-mode">${modeButton('spot', 'Spot')}${modeButton('futures', 'Futures')}</div>
     <div class="mp-zoom"><button type="button" class="ghost-button" data-action="profile-zoom" data-value="-1" aria-label="Zoom out">−</button><span class="mp-zoom-value">${rowPx}</span><button type="button" class="ghost-button" data-action="profile-zoom" data-value="1" aria-label="Zoom in">+</button><button type="button" class="ghost-button" data-action="profile-zoom" data-value="fit">Fit</button></div>
@@ -154,8 +154,119 @@ export function renderProfilePage({header, data, error, loading, prefs, width, r
   else if (error) body = `<div class="mini-empty">Market profile unavailable: ${esc(error)}</div>`;
   else if (!data) body = `<div class="mini-empty">${loading ? 'Loading…' : 'Waiting for data…'}</div>`;
   else if (!data.sessions?.length) body = '<div class="mini-empty">No saved sessions yet.</div>';
-  else body = `<div class="mp-scroll">${profileChart(data, {width, rowPx})}</div>`;
-  const chartPanel = `<section class="panel mp-panel${expanded ? ' panel-expanded' : ''}"><div class="feature-head"><div><span class="eyebrow">${source} · ROW ${prefs.row} PTS · ${prefs.days} SESSIONS</span><h2>Split profile</h2></div>${tools}</div>${body}<p class="panel-note">Letters are half-hour periods (A = 09:15 … M = 15:15–15:40). Shaded: value area (70% of TPOs); highlighted row: TPO POC; bars on the left: futures volume at price, orange = volume POC; blue line: session VWAP from futures. Bars at the column edge mark tails; purple bands are single prints. Row size and the number of sessions are in Chart settings.</p></section>`;
+  else {
+    const notes = (data.layoutNotes || []).map(note => `<div class="mp-note">${esc(note)}</div>`).join('');
+    body = `${notes}<div class="mp-scroll">${profileChart(data, {width, rowPx, splitView: spreadKeys(layout, data.entries?.length ? data.entries : data.sessions)})}</div>${profileMenuHtml(menu)}`;
+  }
+  const chartPanel = `<section class="panel mp-panel${expanded ? ' panel-expanded' : ''}"><div class="feature-head"><div><span class="eyebrow">${source} · ROW ${prefs.row} PTS · ${prefs.days} SESSIONS</span><h2>Split profile</h2></div>${tools}</div>${body}<p class="panel-note">Letters are half-hour periods (A = 09:15 … M = 15:15–15:40). Shaded: value area (70% of TPOs); highlighted row: TPO POC; bars on the left: futures volume at price, orange = volume POC; blue line: session VWAP from futures. Bars at the column edge mark tails; purple bands are single prints. Right-click (or long-press) a profile to split it by period, split it at a letter, or merge it with its neighbours; the layout is kept per date. Row size and the number of sessions are in Chart settings.</p></section>`;
   const levels = data?.sessions?.length ? `<section class="panel mp-levels-card"><div class="feature-head"><div><span class="eyebrow">LATEST SESSION · LAST 20 SESSIONS</span><h2>Profile levels</h2></div></div>${profileLevelsTable(data.levels, {spot: data.spot})}<p class="panel-note">Naked POCs are earlier POCs no later session has traded through; poor highs and lows are flat extremes no later session has taken out. Distances are from the latest close${data.mode === 'spot' ? ' (spot)' : ' (futures)'}.</p></section>` : '';
   return `<div class="detail-page market-profile-page">${header}${chartPanel}${levels}</div>`;
+}
+
+// Layout: merges, splits at a letter and the letter-column view ------------------------------
+// { merges: [[date, date, …]], splits: {date: letter}, spread: [entry key], spreadAll: bool }. Saved by date, so a layout
+// follows its sessions across paging and refreshes; groups that are not fully drawn are simply drawn apart by the server.
+const MAX_MERGE = 10, MAX_SAVED = 60, LETTERS = 'ABCDEFGHIJKLM';
+const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+export const EMPTY_LAYOUT = Object.freeze({merges: [], splits: {}, spread: [], spreadAll: false});
+
+export function normalizeLayout(raw) {
+  const merges = Array.isArray(raw?.merges) ? raw.merges.filter(group => Array.isArray(group) && group.length >= 2 && group.length <= MAX_MERGE && group.every(isDate)) : [];
+  const splits = Object.fromEntries(Object.entries(raw?.splits || {}).filter(([date, letter]) => isDate(date) && LETTERS.slice(1).includes(letter)));
+  const spread = Array.isArray(raw?.spread) ? raw.spread.filter(key => typeof key === 'string' && key.split(',').every(isDate)) : [];
+  // Keep the most recent entries only: old layouts are of no use once their sessions page out of reach.
+  const recent = (list, dateOf) => [...list].sort((a, b) => dateOf(b).localeCompare(dateOf(a))).slice(0, MAX_SAVED);
+  return {merges: recent(merges, group => group.at(-1)), splits: Object.fromEntries(recent(Object.entries(splits), ([date]) => date)),
+    spread: recent(spread, key => key), spreadAll: raw?.spreadAll === true};
+}
+
+/** merge and split query parameters for /api/profile (empty strings when there is nothing to send). */
+export function layoutParams(layout) {
+  return {merge: layout.merges.map(group => group.join(',')).join(';'),
+    split: Object.entries(layout.splits).sort(([a], [b]) => a.localeCompare(b)).map(([date, letter]) => `${date}:${letter}`).join(',')};
+}
+
+/** The entry keys drawn in letter columns. */
+export function spreadKeys(layout, entries) {
+  return new Set(layout.spreadAll ? (entries || []).filter(entry => entry.kind !== 'composite').map(entryKey) : layout.spread);
+}
+
+const datesOf = entry => entry.dates || [entry.date];
+
+/** Which entry, price row and letter a point in the chart falls on. geometry comes from the SVG's data attributes. */
+export function profileHit(entries, geometry, x, y) {
+  const column = geometry.columns.find(item => x >= item.x0 && x < item.x0 + item.w);
+  if (!column) return null;
+  const entry = entries[column.index];
+  if (!entry) return null;
+  const price = geometry.top - geometry.row * Math.ceil((y - geometry.header) / geometry.rowPx);
+  const tpo = entry.rows.find(item => item.price === price)?.tpo || '';
+  const slot = Math.floor((x - column.letterX) / column.charW);
+  let letter = null;
+  if (slot >= 0 && entry.kind !== 'composite') letter = column.spread ? (tpo.includes(LETTERS[slot]) ? LETTERS[slot] : null) : tpo[slot] || null;
+  return {index: column.index, entry, price, tpo, letter};
+}
+
+/** Context-menu items for one entry: {action, label, disabled, title}. */
+export function profileMenuItems({entries, index, layout, mode, letter}) {
+  const entry = entries[index], key = entryKey(entry), composite = entry.kind === 'composite', part = entry.kind === 'part';
+  const spread = spreadKeys(layout, entries).has(key);
+  const items = [];
+  items.push(composite ? {action: 'spread-this', label: 'Split this profile', disabled: true, title: 'A merged profile has no single session to lay out by period'}
+    : {action: spread ? 'unspread-this' : 'spread-this', label: spread ? 'Unsplit this profile' : 'Split this profile', title: 'Place each letter in its half-hour column'});
+  items.push({action: layout.spreadAll ? 'unspread-all' : 'spread-all', label: layout.spreadAll ? 'Unsplit all profiles' : 'Split all profiles'});
+  if (part) items.push({action: 'join-split', label: 'Join split', title: `Draw ${entry.date} as one session again`});
+  else if (composite) items.push({action: 'split-at', label: 'Split at letter', disabled: true, title: 'Unmerge first to split a session'});
+  else if (letter && letter !== 'A') items.push({action: 'split-at', letter, label: `Split at letter ${letter}`, title: `Letters before ${letter} in one profile, ${letter} onwards in another`});
+  else items.push({action: 'split-at', label: 'Split at letter', disabled: true, title: letter === 'A' ? 'A is the first letter: nothing would be left before it' : 'Right-click a letter to split there'});
+  const mergeItem = (side, neighbour) => {
+    const label = `Merge profile ${side}`;
+    if (!neighbour) return {action: `merge-${side}`, label, disabled: true, title: `No profile to the ${side}`};
+    if (neighbour.date === entry.date && part && neighbour.kind === 'part') return {action: `merge-${side}`, label, disabled: true, title: 'Use Join split for the two parts of one session'};
+    if (mode === 'futures' && neighbour.contract && entry.contract && neighbour.contract !== entry.contract) return {action: `merge-${side}`, label, disabled: true, title: 'Futures mode cannot merge across a contract rollover'};
+    if (new Set([...datesOf(neighbour), ...datesOf(entry)]).size > MAX_MERGE) return {action: `merge-${side}`, label, disabled: true, title: `At most ${MAX_MERGE} sessions in one profile`};
+    return {action: `merge-${side}`, label};
+  };
+  items.push(mergeItem('left', entries[index - 1]), mergeItem('right', entries[index + 1]));
+  if (composite) items.push({action: 'unmerge', label: 'Unmerge', title: `Draw ${entry.span} sessions apart again`});
+  const used = layout.merges.length || Object.keys(layout.splits).length || layout.spread.length || layout.spreadAll;
+  items.push({action: 'reset-layout', label: 'Reset layout', disabled: !used});
+  return items;
+}
+
+/** The layout after a menu action on entries[index]. */
+export function applyProfileAction(layout, action, {entries, index, letter}) {
+  const entry = entries[index], key = entryKey(entry);
+  const next = {merges: layout.merges.map(group => [...group]), splits: {...layout.splits}, spread: [...layout.spread], spreadAll: layout.spreadAll};
+  const withoutDates = dates => { next.merges = next.merges.filter(group => !group.some(date => dates.includes(date))); for (const date of dates) delete next.splits[date]; };
+  if (action === 'spread-this') { if (!next.spread.includes(key)) next.spread.push(key); }
+  else if (action === 'unspread-this') {
+    if (next.spreadAll) { next.spreadAll = false; next.spread = entries.filter(item => item.kind !== 'composite').map(entryKey); }
+    next.spread = next.spread.filter(item => item !== key);
+  }
+  else if (action === 'spread-all') next.spreadAll = true;
+  else if (action === 'unspread-all') { next.spreadAll = false; next.spread = []; }
+  else if (action === 'split-at' && letter && entry.kind === 'day') next.splits[entry.date] = letter;
+  else if (action === 'join-split') delete next.splits[entry.date];
+  else if (action === 'merge-left' || action === 'merge-right') {
+    const neighbour = entries[action === 'merge-left' ? index - 1 : index + 1];
+    if (!neighbour) return layout;
+    const [first, second] = action === 'merge-left' ? [neighbour, entry] : [entry, neighbour];
+    const dates = [...new Set([...datesOf(first), ...datesOf(second)])];
+    withoutDates(dates);
+    next.spread = next.spread.filter(item => !item.split(',').some(date => dates.includes(date)));
+    next.merges.push(dates);
+  }
+  else if (action === 'unmerge') next.merges = next.merges.filter(group => group.join(',') !== key);
+  else if (action === 'reset-layout') return {...EMPTY_LAYOUT, merges: [], splits: {}, spread: []};
+  return normalizeLayout(next);
+}
+
+/** The context menu: a heading with the row's TPO count, then the items. */
+export function profileMenuHtml(menu) {
+  if (!menu) return '';
+  const {x, y, hit, items} = menu;
+  const head = `<div class="mp-menu-head"><b>${esc(entryLabel(hit.entry))}</b><span>${num(hit.price)} · TPO: ${hit.tpo.length}${hit.letter ? ` · ${hit.letter}` : ''}</span></div>`;
+  const buttons = items.map(item => `<button type="button" role="menuitem" data-action="profile-menu" data-value="${item.action}"${item.letter ? ` data-letter="${item.letter}"` : ''}${item.disabled ? ' disabled' : ''}${item.title ? ` title="${esc(item.title)}"` : ''}>${esc(item.label)}</button>`);
+  return `<div class="mp-menu" role="menu" style="left:${Math.round(x)}px;top:${Math.round(y)}px">${head}${buttons.join('')}</div>`;
 }

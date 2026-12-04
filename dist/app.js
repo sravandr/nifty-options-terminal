@@ -9,7 +9,7 @@ import { renderContractAttractiveness, renderDirection, renderQuickAnalysis } fr
 import { renderStrikeOiCard } from './strike-oi.js';
 import { renderStraddleCard } from './straddle.js';
 import { readyCount, renderBacktest, renderSetupGrid, renderStrategiesPage } from './strategies.js';
-import { renderProfilePage, fitRowPx, spotOffset, PROFILE_DEFAULTS, PROFILE_ROWS, PROFILE_DAYS, PROFILE_ZOOMS } from './market-profile.js';
+import { renderProfilePage, fitRowPx, spotOffset, PROFILE_DEFAULTS, PROFILE_ROWS, PROFILE_DAYS, PROFILE_ZOOMS, normalizeLayout, layoutParams, profileHit, profileMenuItems, applyProfileAction } from './market-profile.js';
 import { contractAttractiveness } from './contract-attractiveness.js';
 import { directionState } from './quick-analysis.js';
 import { chartIndicatorSettings, setChartIndicatorSettings, activeIndicatorCount, indicatorSettingsDialog, indicatorSettingsFromForm } from './indicator-settings.js';
@@ -469,17 +469,24 @@ const PROFILE_KEY='terminal.profile';
 const profilePrefs=(()=>{let saved={};try{saved=JSON.parse(localStorage.getItem(PROFILE_KEY)||'{}')||{}}catch{}
   return {mode:['spot','futures'].includes(saved.mode)?saved.mode:PROFILE_DEFAULTS.mode,row:PROFILE_ROWS.includes(saved.row)?saved.row:PROFILE_DEFAULTS.row,
     days:PROFILE_DAYS.includes(saved.days)?saved.days:PROFILE_DAYS.includes(PROFILE_DEFAULTS.days)?PROFILE_DEFAULTS.days:7,rowPx:PROFILE_ZOOMS.includes(saved.rowPx)?saved.rowPx:PROFILE_DEFAULTS.rowPx}})();
-const profileData={data:null,error:null,loading:false,key:null,errorAt:0,befores:[],centred:null};
+const profileData={data:null,error:null,loading:false,key:null,base:null,errorAt:0,befores:[],centred:null};
 function saveProfilePrefs(){try{localStorage.setItem(PROFILE_KEY,JSON.stringify(profilePrefs))}catch{}}
 const profileBefore=()=>profileData.befores.at(-1)||null;
-function profileQuery(){const query=new URLSearchParams({mode:profilePrefs.mode,row:String(profilePrefs.row),days:String(profilePrefs.days)});const before=profileBefore();if(before)query.set('before',before);return query.toString()}
+function profileBaseQuery(){const query=new URLSearchParams({mode:profilePrefs.mode,row:String(profilePrefs.row),days:String(profilePrefs.days)});const before=profileBefore();if(before)query.set('before',before);return query}
+// Merges and splits go to the server; the letter-column view is drawn here only.
+const PROFILE_LAYOUT_KEY='terminal.profile.layout';
+let profileLayout=(()=>{try{return normalizeLayout(JSON.parse(localStorage.getItem(PROFILE_LAYOUT_KEY)||'{}'))}catch{return normalizeLayout({})}})();
+let profileMenu=null,profilePressedAt=0;
+function saveProfileLayout(){try{localStorage.setItem(PROFILE_LAYOUT_KEY,JSON.stringify(profileLayout))}catch{}}
+function profileQuery(){const query=profileBaseQuery(),{merge,split}=layoutParams(profileLayout);if(merge)query.set('merge',merge);if(split)query.set('split',split);return query.toString()}
 const profileLive=()=>dataMode()!=='demo'&&!!marketStatus()?.chain;
 const profileWidth=()=>Math.max(600,(document.querySelector('.main-content')?.clientWidth||window.innerWidth-120)-72);
 function profileChartWidth(){return panelExpanded('market-profile')?expandedSize().width:profileWidth()}
 function marketProfilePage(){
   return renderProfilePage({header:pageHeader('AUCTION STRUCTURE','Market Profile','Time and futures volume at each price for the latest sessions, with value areas, structure and untested levels.'),
     data:profileData.data,error:profileData.error,loading:profileData.loading,prefs:profilePrefs,width:profileChartWidth(),rowPx:profilePrefs.rowPx,
-    expanded:panelExpanded('market-profile'),expandButton:expandButton('market-profile','market profile'),live:profileLive(),paged:profileData.befores.length>0});
+    expanded:panelExpanded('market-profile'),expandButton:expandButton('market-profile','market profile'),live:profileLive(),paged:profileData.befores.length>0,
+    layout:profileLayout,menu:profileMenu});
 }
 // Keep the reader's place in the chart across a refresh; the first draw of a request centres spot.
 function redrawProfile(){
@@ -495,12 +502,14 @@ async function loadProfile(force=false){
   if(!profileLive()||profileData.loading)return;
   const key=profileQuery();
   if(!force&&profileData.key===key&&(profileData.data||profileData.error&&Date.now()-profileData.errorAt<60000))return;
-  profileData.loading=true;if(profileData.key!==key){profileData.data=null;profileData.error=null;profileData.centred=null}profileData.key=key;
+  const base=profileBaseQuery().toString(),sameBase=profileData.base===base;
+  profileData.loading=true;if(profileData.key!==key){if(!sameBase){profileData.data=null;profileData.centred=null}else if(profileData.centred===profileData.key)profileData.centred=key;profileData.error=null}profileData.key=key;profileData.base=base;
   try{const response=await fetch(`/api/profile?${key}`);if(!response.ok)throw new Error(`${response.status} ${await response.text()}`);
     const data=await response.json();if(profileData.key===key){profileData.data=data;profileData.error=null}}
   catch(error){if(profileData.key===key){profileData.error=error.message;profileData.errorAt=Date.now()}}
   finally{profileData.loading=false}
   if(getRoute()==='/market-profile')redrawProfile();
+  if(profileQuery()!==key&&getRoute()==='/market-profile')loadProfile();               // the layout or range changed while this loaded
 }
 const profileTimer=setInterval(()=>{if(getRoute()==='/market-profile'&&marketStatus()?.market==='open'&&!profileBefore()&&!document.hidden)loadProfile(true)},60000);profileTimer.unref?.();
 // Strategies --------------------------------------------------------------------
@@ -931,7 +940,9 @@ function setupLayoutSplitter(){
   handle.addEventListener('pointerdown',e=>{const start=[...shares],pair=start[0]+start[1],extent=Math.max(1,layout.querySelector('.chart-grid').clientHeight+layout.querySelector('.lower-row').clientHeight);trackSplitDrag(handle,e,'y',px=>apply(start,px/extent*pair,false))});
 }
 
-root.addEventListener('click',e=>{const target=e.target.closest('[data-action]');if(!target){if(e.target.closest('.indicator-dialog'))return;if((state.timeframeMenu&&!e.target.closest('.timeframe-widget'))||(state.indicatorMenu&&!e.target.closest('.indicator-widget'))){state.timeframeMenu=null;state.indicatorMenu=false;render()}return}const action=target.dataset.action,side=target.dataset.side,strike=Number(target.dataset.strike),expiry=target.dataset.expiry;let rerender=true;
+root.addEventListener('click',e=>{const target=e.target.closest('[data-action]');if(target?.dataset.action==='profile-menu'){profileMenuAction(target.dataset.value,target.dataset.letter);return}
+  if(profileMenu&&!e.target.closest('.mp-menu')){closeProfileMenu();if(!target)return}
+  if(!target){if(e.target.closest('.indicator-dialog'))return;if((state.timeframeMenu&&!e.target.closest('.timeframe-widget'))||(state.indicatorMenu&&!e.target.closest('.indicator-widget'))){state.timeframeMenu=null;state.indicatorMenu=false;render()}return}const action=target.dataset.action,side=target.dataset.side,strike=Number(target.dataset.strike),expiry=target.dataset.expiry;let rerender=true;
   if(action!=='toggle-timeframe'&&action!=='set-timeframe')state.timeframeMenu=null;
   if(!['toggle-indicators','reset-indicators'].includes(action))state.indicatorMenu=false;
   if(action==='theme'){const next=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=next;try{localStorage.setItem('terminal-theme',next)}catch{}}
@@ -991,6 +1002,33 @@ function markNewsLinkSeen(event){
   const button=document.querySelector('.news-mark-seen'),remaining=document.querySelectorAll('.news-item-new').length;
   if(button){if(remaining)button.textContent=`Mark ${remaining} new as seen`;else button.remove()}
 }
+function openProfileMenu(svg,clientX,clientY){
+  const entries=profileData.data?.entries?.length?profileData.data.entries:profileData.data?.sessions;if(!entries?.length)return false;
+  const box=svg.getBoundingClientRect(),scale=(Number(svg.getAttribute('width'))||box.width)/(box.width||1);
+  const columns=[...svg.querySelectorAll('g.mp-day')].map(g=>({index:Number(g.dataset.index),x0:Number(g.dataset.x0),w:Number(g.dataset.w),letterX:Number(g.dataset.letterX),charW:Number(g.dataset.charW),spread:g.dataset.spread==='1'}));
+  const geometry={columns,top:Number(svg.dataset.top),row:Number(svg.dataset.row),rowPx:Number(svg.dataset.rowPx),header:Number(svg.dataset.header)};
+  const hit=profileHit(entries,geometry,(clientX-box.left)*scale,(clientY-box.top)*scale);if(!hit)return false;
+  const items=profileMenuItems({entries,index:hit.index,layout:profileLayout,mode:profileData.data.mode,letter:hit.letter});
+  profileMenu={x:Math.max(4,Math.min(clientX,window.innerWidth-236)),y:Math.max(4,Math.min(clientY,window.innerHeight-34*items.length-70)),hit,items,entries};
+  redrawProfile();return true;
+}
+function closeProfileMenu(){if(!profileMenu)return false;profileMenu=null;redrawProfile();return true}
+function profileMenuAction(action,letter){
+  const menu=profileMenu;if(!menu)return;profileMenu=null;
+  const before=profileQuery();
+  profileLayout=applyProfileAction(profileLayout,action,{entries:menu.entries,index:menu.hit.index,letter});saveProfileLayout();
+  if(profileQuery()!==before)loadProfile();
+  redrawProfile();
+}
+root.addEventListener('contextmenu',e=>{const svg=e.target.closest?.('.mp-chart');if(!svg)return;
+  if(Date.now()-profilePressedAt<800){e.preventDefault();return}                  // the long press already opened it
+  if(openProfileMenu(svg,e.clientX,e.clientY))e.preventDefault()});
+let profilePress=null;
+root.addEventListener('pointerdown',e=>{if(e.pointerType!=='touch'&&e.pointerType!=='pen')return;const svg=e.target.closest?.('.mp-chart');if(!svg)return;
+  clearTimeout(profilePress?.timer);const x=e.clientX,y=e.clientY;profilePress={x,y,timer:setTimeout(()=>{profilePress=null;if(openProfileMenu(svg,x,y))profilePressedAt=Date.now()},550)}});
+const cancelProfilePress=e=>{if(!profilePress)return;if(e.type==='pointermove'&&Math.hypot(e.clientX-profilePress.x,e.clientY-profilePress.y)<10)return;clearTimeout(profilePress.timer);profilePress=null};
+['pointermove','pointerup','pointercancel'].forEach(type=>root.addEventListener(type,cancelProfilePress));
+window.addEventListener('keydown',e=>{if(e.key==='Escape')closeProfileMenu()});
 root.addEventListener('click',markNewsLinkSeen);
 root.addEventListener('auxclick',markNewsLinkSeen);
 root.addEventListener('submit',e=>{

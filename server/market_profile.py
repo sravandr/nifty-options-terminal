@@ -112,11 +112,38 @@ def _runs(prices: list[int], row: int) -> list[dict]:
     return runs
 
 
+def _bar_open(time: float) -> int:
+    """09:15 IST on the day of `time`."""
+    return session_open((int(time) + IST_OFFSET) // 86400)
+
+
+def _period(time: float, opened: int) -> int:
+    return min(max(int(time - opened) // PERIOD, 0), len(LETTERS) - 1)
+
+
+def split_bars(bars: list[dict], start: int, letter: str) -> tuple[list[dict], list[dict]]:
+    """A session's bars before the half hour `letter` and from it on."""
+    cut = start + LETTERS.index(letter) * PERIOD
+    return [bar for bar in bars if bar["time"] < cut], [bar for bar in bars if bar["time"] >= cut]
+
+
+def part_label(letter: str) -> tuple[str, str]:
+    """Labels for the two parts of a split at `letter`: ("A–F", "G–M"), or ("A", "B–M")."""
+    index = LETTERS.index(letter)
+    first = LETTERS[0] if index == 1 else f"{LETTERS[0]}–{LETTERS[index - 1]}"
+    return first, f"{letter}–{LETTERS[-1]}"
+
+
 def build_day(price_bars: list[dict], volume_bars: list[dict], row: int, start: int) -> dict:
-    """One session's profile from its 1-minute price bars and (already price-aligned) futures volume bars."""
-    tpo: dict[int, set[int]] = {}
+    """A profile from 1-minute price bars and (already price-aligned) futures volume bars.
+
+    Usually one session. Bars from several sessions make a composite: each session's letters count
+    separately (two sessions' A periods are two TPOs), and the VWAP runs on from the first session.
+    """
+    tpo: dict[int, set[tuple[int, int]]] = {}
     for bar in price_bars:
-        period = min(max(int(bar["time"] - start) // PERIOD, 0), len(LETTERS) - 1)
+        opened = _bar_open(bar["time"])
+        period = (opened, _period(bar["time"], opened))
         for price in range(_bucket(bar["low"], row), _bucket(bar["high"], row) + 1, row):
             tpo.setdefault(price, set()).add(period)
     volume: dict[int, float] = {}
@@ -156,18 +183,19 @@ def build_day(price_bars: list[dict], volume_bars: list[dict], row: int, start: 
             continue
         total_value += (bar["high"] + bar["low"] + bar["close"]) / 3 * amount
         total_volume += amount
-        samples[start + (int(bar["time"] - start) // 300) * 300] = round(total_value / total_volume, 2)
+        opened = _bar_open(bar["time"])
+        samples[opened + (int(bar["time"] - opened) // 300) * 300] = round(total_value / total_volume, 2)
     vwap = [[moment, value] for moment, value in sorted(samples.items())]
     ib = [bar for bar in price_bars if bar["time"] < start + 2 * PERIOD]
     return {
-        "rows": [{"price": price, "tpo": "".join(LETTERS[p] for p in sorted(tpo[price])), "volume": round(volume.get(price, 0))}
+        "rows": [{"price": price, "tpo": "".join(LETTERS[p] for _, p in sorted(tpo[price])), "volume": round(volume.get(price, 0))}
                  for price in reversed(prices)],
         "open": price_bars[0]["open"], "close": price_bars[-1]["close"], "high": high, "low": low,
         "poc": poc, "vah": vah, "val": val, "vpoc": vpoc,
         "ibHigh": max(bar["high"] for bar in ib) if ib else None, "ibLow": min(bar["low"] for bar in ib) if ib else None,
         "tails": tails, "poor": poor, "singles": singles, "vwap": vwap,
         "minutes": len(price_bars), "totalVolume": round(sum(volume.values())),
-        "periods": max(int(bar["time"] - start) // PERIOD for bar in price_bars) + 1,
+        "periods": _period(price_bars[-1]["time"], _bar_open(price_bars[-1]["time"])) + 1,
     }
 
 

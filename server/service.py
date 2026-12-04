@@ -1504,21 +1504,97 @@ PROFILE_LOOKBACK = 20            # sessions read for untested POCs and poor high
 PROFILE_CACHE_SECONDS = 900      # a history audit can still fill a past minute; re-read completed days after this
 
 
-def profile_session(day: int, mode: str, row: int, candles: dict[str, list[dict]], live: bool) -> dict | None:
-    """One session's profile from its saved (and, today, pending) candles; None when there is no data."""
-    start = mp.session_open(day)
+def profile_bars(day: int, mode: str, candles: dict[str, list[dict]]) -> tuple[list[dict], list[dict], str | None]:
+    """(price bars, price-aligned futures volume bars, front contract) for one session."""
     spot = [bar for bar in candles.get(SPOT, []) if is_session_time(bar["time"])]
     contracts = {symbol: [bar for bar in candles.get(symbol, []) if is_session_time(bar["time"])] for symbol in mp.future_candidates(day)}
     contract = mp.front_contract(contracts)
     future = contracts.get(contract, []) if contract else []
     if mode == "spot":
-        price, volume = spot, mp.shift_to_spot(future, spot)
-    else:
-        price, volume = future, future
+        return spot, mp.shift_to_spot(future, spot), contract
+    return future, future, contract
+
+
+def profile_session(day: int, mode: str, row: int, candles: dict[str, list[dict]], live: bool) -> dict | None:
+    """One session's profile from its saved (and, today, pending) candles; None when there is no data."""
+    price, volume, contract = profile_bars(day, mode, candles)
     if not price:
         return None
-    return {**mp.build_day(price, volume, row, start), "day": day, "date": mp.day_date(day).isoformat(),
-            "start": start, "contract": contract, "live": live}
+    start = mp.session_open(day)
+    return {**mp.build_day(price, volume, row, start), "kind": "day", "span": 1, "day": day,
+            "date": mp.day_date(day).isoformat(), "start": start, "contract": contract, "live": live}
+
+
+def parse_profile_layout(query) -> tuple[list[list[str]], dict[str, str]]:
+    """merge=d1,d2;d3,d4,d5 (groups of ISO dates) and split=d1:G,d2:C (a date and the first letter of its second part)."""
+    merges, splits = [], {}
+    for group in filter(None, (query.get("merge") or "").split(";")):
+        dates = group.split(",")
+        if len(dates) < 2 or len(dates) > 10:
+            raise ValueError("merge")
+        for item in dates:
+            datetime.strptime(item, "%Y-%m-%d")
+        merges.append(dates)
+    for item in filter(None, (query.get("split") or "").split(",")):
+        date, _, letter = item.partition(":")
+        datetime.strptime(date, "%Y-%m-%d")
+        if letter not in mp.LETTERS[1:]:
+            raise ValueError("split")
+        splits[date] = letter
+    return merges, splits
+
+
+def apply_profile_layout(shown: list[dict], merges, splits, mode: str, row: int, read_candles) -> tuple[list[dict], list[str]]:
+    """The columns to draw: merged groups become one composite, split sessions two parts; anything invalid is noted and drawn as is."""
+    index = {session["date"]: i for i, session in enumerate(shown)}
+    notes, group_at, merged = [], {}, set()
+    for dates in merges:
+        positions = [index.get(date) for date in dates]
+        if None in positions:
+            continue                                                  # not all drawn (paged away): draw the days apart
+        if positions != list(range(positions[0], positions[0] + len(positions))):
+            notes.append(f"Merge {dates[0]}…{dates[-1]} skipped: the sessions are not next to each other")
+            continue
+        days = [shown[i] for i in positions]
+        if mode == "futures" and len({day["contract"] for day in days}) > 1:
+            notes.append(f"Merge {dates[0]}…{dates[-1]} skipped in futures mode: it crosses a contract rollover")
+            continue
+        if merged & set(positions):
+            continue
+        group_at[positions[0]] = days
+        merged.update(positions)
+    entries, i = [], 0
+    while i < len(shown):
+        if i in group_at:
+            days = group_at[i]
+            price, volume = [], []
+            for day in days:
+                day_price, day_volume, _ = profile_bars(day["day"], mode, read_candles(day["day"]))
+                price += day_price
+                volume += day_volume
+            entries.append({**mp.build_day(price, volume, row, days[0]["start"]), "kind": "composite", "span": len(days),
+                            "dates": [day["date"] for day in days], "date": days[0]["date"], "dateEnd": days[-1]["date"],
+                            "starts": [day["start"] for day in days], "day": days[-1]["day"], "start": days[0]["start"],
+                            "contract": days[-1]["contract"], "live": any(day["live"] for day in days),
+                            "ibHigh": None, "ibLow": None})
+            i += len(days)
+            continue
+        session = shown[i]
+        letter = splits.get(session["date"])
+        parts = []
+        if letter:
+            price, volume, _ = profile_bars(session["day"], mode, read_candles(session["day"]))
+            pieces = list(zip(mp.split_bars(price, session["start"], letter), mp.split_bars(volume, session["start"], letter), mp.part_label(letter)))
+            if all(piece[0] for piece in pieces):
+                parts = [{**mp.build_day(part_price, part_volume, row, session["start"]), "kind": "part", "span": 1, "part": label,
+                          "splitAt": letter, "date": session["date"], "day": session["day"], "start": session["start"],
+                          "contract": session["contract"], "live": session["live"] and label.endswith("M")}
+                         for part_price, part_volume, label in pieces]
+                parts[1]["ibHigh"] = parts[1]["ibLow"] = None                # the first hour belongs to the first part
+                parts[0]["rollover"] = session.get("rollover", False)
+        entries += parts or [session]
+        i += 1
+    return entries, notes
 
 
 async def market_profile(request):
@@ -1528,6 +1604,7 @@ async def market_profile(request):
     try:
         row, days = int(query.get("row", 10)), int(query.get("days", 7))
         before = mp.day_number(datetime.strptime(query["before"], "%Y-%m-%d").date()) if query.get("before") else None
+        merges, splits = parse_profile_layout(query)
     except ValueError as exc:
         raise web.HTTPBadRequest(text="Invalid profile request") from exc
     if mode not in ("spot", "futures") or row not in PROFILE_ROWS or days not in PROFILE_DAYS:
@@ -1540,16 +1617,16 @@ async def market_profile(request):
     cache = collector.__dict__.setdefault("profile_cache", {})
     first = await asyncio.to_thread(store.first_candle_time, SPOT)
     if first is None:
-        return json_response({"mode": mode, "row": row, "days": days, "sessions": [], "levels": [], "month": None,
-                              "spot": None, "hasEarlier": False, "asOf": int(now)})
+        return json_response({"mode": mode, "row": row, "days": days, "sessions": [], "entries": [], "layoutNotes": [],
+                              "levels": [], "month": None, "spot": None, "hasEarlier": False, "asOf": int(now)})
     earliest = (int(first) + mp.IST_OFFSET) // 86400
     # Today folds in minutes not saved yet (on the event loop); past sessions are read in a worker thread and cached.
-    today_session = None
+    today_session, today_candles = None, None
     today_open = mp.session_open(today)
     if last_day == today and mp.is_weekday_day(today) and now >= today_open:
         candles = await asyncio.to_thread(store.candles_between, [SPOT] + mp.future_candidates(today), today_open, today_open + session_seconds)
-        candles = {symbol: collector.overlay_pending(symbol, bars, today_open, today_open + session_seconds) for symbol, bars in candles.items()}
-        today_session = await asyncio.to_thread(profile_session, today, mode, row, candles, now < today_open + session_seconds + 600)
+        today_candles = {symbol: collector.overlay_pending(symbol, bars, today_open, today_open + session_seconds) for symbol, bars in candles.items()}
+        today_session = await asyncio.to_thread(profile_session, today, mode, row, today_candles, now < today_open + session_seconds + 600)
     month_start, month_end, month_name = mp.previous_month(last_day)
 
     def load(day):
@@ -1574,8 +1651,18 @@ async def market_profile(request):
     shown = sessions[-days:]
     spot = shown[-1]["close"] if shown else None
     levels = mp.key_levels(sessions[-PROFILE_LOOKBACK:], row, spot, month)
-    return json_response({"mode": mode, "row": row, "days": days, "sessions": shown, "levels": levels, "month": month,
-                          "spot": spot, "hasEarlier": bool(shown) and shown[0]["day"] > earliest, "asOf": int(now)})
+
+    # Merges and splits re-read only the sessions they touch (today from the candles already in hand).
+    def read_candles(day):
+        if day == today and today_candles is not None:
+            return today_candles
+        start = mp.session_open(day)
+        return store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_seconds)
+    entries, notes = (await asyncio.to_thread(apply_profile_layout, shown, merges, splits, mode, row, read_candles)
+                      if merges or splits else (shown, []))
+    return json_response({"mode": mode, "row": row, "days": days, "sessions": shown, "entries": entries, "layoutNotes": notes,
+                          "levels": levels, "month": month, "spot": spot,
+                          "hasEarlier": bool(shown) and shown[0]["day"] > earliest, "asOf": int(now)})
 
 async def chain_session(request):
     """Straddle, expected move, ATM IV, PCR and max pain through the latest session."""

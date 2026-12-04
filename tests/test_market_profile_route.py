@@ -109,8 +109,46 @@ class ProfileRouteTests(unittest.TestCase):
         read_starts = {call.args[1] for call in reads.call_args_list}
         self.assertEqual(read_starts, {DAYS[2]})
 
+    def test_merged_sessions_become_one_composite_entry(self):
+        data = body(self.get(mode="spot", row=10, days=7, merge="2026-11-30,2026-12-01"))
+        self.assertEqual(len(data["sessions"]), 3)                           # the per-day list is unchanged
+        kinds = [(entry["kind"], entry.get("dates")) for entry in data["entries"]]
+        self.assertEqual(kinds, [("composite", ["2026-11-30", "2026-12-01"]), ("day", None)])
+        composite = data["entries"][0]
+        self.assertEqual(composite["span"], 2)
+        self.assertEqual((composite["low"], composite["high"]), (24900, 25040))
+        self.assertIsNone(composite["ibHigh"])
+        self.assertEqual(composite["starts"], [DAYS[0], DAYS[1]])
+        self.assertEqual(sum(len(row["tpo"]) for row in composite["rows"]),
+                         sum(len(row["tpo"]) for day in data["sessions"][:2] for row in day["rows"]))
+        self.assertEqual(data["layoutNotes"], [])
+
+    def test_futures_mode_refuses_a_merge_across_the_rollover(self):
+        data = body(self.get(mode="futures", row=10, days=7, merge="2026-11-30,2026-12-01"))
+        self.assertEqual([entry["kind"] for entry in data["entries"]], ["day", "day", "day"])
+        self.assertTrue(any("rollover" in note for note in data["layoutNotes"]))
+
+    def test_a_merge_of_days_that_are_not_neighbours_is_ignored(self):
+        data = body(self.get(mode="spot", row=10, days=7, merge="2026-11-30,2026-12-02"))
+        self.assertEqual([entry["kind"] for entry in data["entries"]], ["day", "day", "day"])
+        self.assertEqual(len(data["layoutNotes"]), 1)
+
+    def test_split_at_a_letter_gives_two_parts_of_one_session(self):
+        data = body(self.get(mode="spot", row=10, days=7, split="2026-12-01:B"))
+        parts = [entry for entry in data["entries"] if entry["date"] == "2026-12-01"]
+        self.assertEqual([(entry["kind"], entry["part"]) for entry in parts], [("part", "A"), ("part", "B–M")])
+        self.assertEqual({row["tpo"] for row in parts[0]["rows"]}, {"A"})
+        self.assertEqual({row["tpo"] for row in parts[1]["rows"]}, {"B"})
+        self.assertGreater(parts[0]["totalVolume"], 0)
+        self.assertGreater(parts[1]["totalVolume"], 0)
+
+    def test_a_split_with_nothing_on_one_side_is_ignored(self):
+        data = body(self.get(mode="spot", row=10, days=7, split="2026-12-01:H"))   # the fixture day trades A and B only
+        self.assertEqual([entry["kind"] for entry in data["entries"]], ["day", "day", "day"])
+
     def test_invalid_inputs_are_rejected(self):
-        for query in ({"mode": "cash"}, {"row": 7}, {"days": 3}, {"before": "yesterday"}):
+        for query in ({"mode": "cash"}, {"row": 7}, {"days": 3}, {"before": "yesterday"}, {"split": "2026-12-01:Z"},
+                      {"split": "2026-12-01:A"}, {"merge": "2026-11-30"}, {"merge": "yesterday,today"}):
             with self.subTest(query=query), self.assertRaises(service.web.HTTPBadRequest):
                 self.get(**query)
 

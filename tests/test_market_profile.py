@@ -80,6 +80,29 @@ class BuildDayTests(unittest.TestCase):
         self.assertEqual(day["poor"], {"high": False, "low": True})
 
 
+class CompositeTests(unittest.TestCase):
+    def test_letters_from_several_sessions_each_count(self):
+        next_start = START + 86400
+        bars = [bar(0, 100, 109), bar(30, 100, 109)] + [{**bar(0, 100, 119), "time": next_start}]
+        merged = mp.build_day(bars, [], 10, START)
+        self.assertEqual(letters(merged), {100: "ABA", 110: "A"})      # day 1 A and B, then day 2 A
+        self.assertEqual(merged["poc"], 100)
+
+    def test_vwap_runs_on_across_the_merged_sessions(self):
+        next_start = START + 86400
+        vol = [bar(0, 100, 100, 100, close=100), {**bar(0, 120, 120, 100, close=120), "time": next_start}]
+        merged = mp.build_day([bar(0, 100, 120)], vol, 10, START)
+        self.assertEqual(merged["vwap"], [[START, 100.0], [next_start, 110.0]])
+
+    def test_split_bars_at_a_letter(self):
+        bars = [bar(0, 1, 2), bar(29, 1, 2), bar(30, 1, 2), bar(200, 1, 2)]
+        before, after = mp.split_bars(bars, START, "B")
+        self.assertEqual([b["time"] for b in before], [START, START + 29 * 60])
+        self.assertEqual([b["time"] for b in after], [START + 30 * 60, START + 200 * 60])
+        self.assertEqual(mp.part_label("B"), ("A", "B–M"))
+        self.assertEqual(mp.part_label("G"), ("A–F", "G–M"))
+
+
 class BasisTests(unittest.TestCase):
     def test_futures_bars_are_shifted_by_each_minutes_basis(self):
         spot = [bar(0, 100, 110, close=105), bar(2, 100, 110, close=104)]

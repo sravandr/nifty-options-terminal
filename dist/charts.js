@@ -437,6 +437,18 @@ export function multiLineByTime(series,w=600,h=225){
   const lines=series.filter(s=>s.points.length).map(s=>`<polyline points="${s.points.map(p=>`${(pad+(p.time-t0)/span*(w-2*pad)).toFixed(2)},${(pad+(max-p.value)/range*(h-2*pad)).toFixed(2)}`).join(' ')}" fill="none" stroke="${s.color}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>`).join('');
   return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${series.map(s=>s.name).join(', ')} comparison chart">${grid}${lines}</svg>`;
 }
+/** Time labels under a multiLineByTime chart (same width and padding): the first bar, then each IST hour. */
+export function timeAxis(series,w=600,pad=28){
+  const times=series.flatMap(s=>(s.points||[]).map(p=>p.time));
+  if(!times.length)return '';
+  const t0=Math.min(...times),t1=Math.max(...times),span=t1-t0||1;
+  const clock=t=>new Date(t*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false});
+  const left=t=>+((pad+(t-t0)/span*(w-2*pad))/w*100).toFixed(2);
+  const ticks=[t0];
+  // IST is UTC+5:30, so an IST hour starts where (time + 19800) is a multiple of 3600. Skip one within 20 minutes of the first bar.
+  for(let t=t0-(t0+19800)%3600+3600;t<=t1;t+=3600)if(t-t0>=1200)ticks.push(t);
+  return `<div class="time-axis">${ticks.map(t=>`<span style="left:${left(t)}%">${clock(t)}</span>`).join('')}</div>`;
+}
 export function bars(values,w=680,h=240,markers=[],compact=false){
   const pad=compact?6:32,max=Math.max(...values.map(v=>Math.abs(v.value)),1),step=(w-2*pad)/values.length;
   const barsMarkup=values.map((v,i)=>{const x=pad+i*step+step*.17,bh=Math.abs(v.value)/max*(h*(compact?.4:.37)),y=v.value>=0?h/2-bh:h/2;return `<rect x="${x}" y="${y}" width="${step*.66}" height="${bh}" rx="${compact?1:2}" fill="${v.value>=0?'#34bfa4':'#da747b'}"><title>${v.label}: ${v.value}</title></rect>`}).join('');

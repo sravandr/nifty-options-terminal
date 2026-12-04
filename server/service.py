@@ -1544,8 +1544,11 @@ def parse_profile_layout(query) -> tuple[list[list[str]], dict[str, str]]:
     return merges, splits
 
 
-def apply_profile_layout(shown: list[dict], merges, splits, mode: str, row: int, read_candles) -> tuple[list[dict], list[str]]:
-    """The columns to draw: merged groups become one composite, split sessions two parts; anything invalid is noted and drawn as is."""
+def apply_profile_layout(shown: list[dict], merges, splits, mode: str, row: int, read_candles, memo=None) -> tuple[list[dict], list[str]]:
+    """The columns to draw: merged groups become one composite, split sessions two parts; anything invalid is noted and drawn as is.
+
+    memo(key, live, build) may cache what build() returns for columns made of completed sessions only."""
+    memo = memo or (lambda key, live, build: build())
     index = {session["date"]: i for i, session in enumerate(shown)}
     notes, group_at, merged = [], {}, set()
     for dates in merges:
@@ -1567,30 +1570,38 @@ def apply_profile_layout(shown: list[dict], merges, splits, mode: str, row: int,
     while i < len(shown):
         if i in group_at:
             days = group_at[i]
-            price, volume = [], []
-            for day in days:
-                day_price, day_volume, _ = profile_bars(day["day"], mode, read_candles(day["day"]))
-                price += day_price
-                volume += day_volume
-            entries.append({**mp.build_day(price, volume, row, days[0]["start"]), "kind": "composite", "span": len(days),
-                            "dates": [day["date"] for day in days], "date": days[0]["date"], "dateEnd": days[-1]["date"],
-                            "starts": [day["start"] for day in days], "day": days[-1]["day"], "start": days[0]["start"],
-                            "contract": days[-1]["contract"], "live": any(day["live"] for day in days),
-                            "ibHigh": None, "ibLow": None})
+
+            def composite(days=days):
+                price, volume = [], []
+                for day in days:
+                    day_price, day_volume, _ = profile_bars(day["day"], mode, read_candles(day["day"]))
+                    price += day_price
+                    volume += day_volume
+                return {**mp.build_day(price, volume, row, days[0]["start"]), "kind": "composite", "span": len(days),
+                        "dates": [day["date"] for day in days], "date": days[0]["date"], "dateEnd": days[-1]["date"],
+                        "starts": [day["start"] for day in days], "day": days[-1]["day"], "start": days[0]["start"],
+                        "contract": days[-1]["contract"], "live": any(day["live"] for day in days),
+                        "ibHigh": None, "ibLow": None}
+            entries.append(memo(("merge", mode, row, tuple(day["day"] for day in days)), any(day["live"] for day in days), composite))
             i += len(days)
             continue
         session = shown[i]
         letter = splits.get(session["date"])
         parts = []
         if letter:
-            price, volume, _ = profile_bars(session["day"], mode, read_candles(session["day"]))
-            pieces = list(zip(mp.split_bars(price, session["start"], letter), mp.split_bars(volume, session["start"], letter), mp.part_label(letter)))
-            if all(piece[0] for piece in pieces):
-                parts = [{**mp.build_day(part_price, part_volume, row, session["start"]), "kind": "part", "span": 1, "part": label,
+            def split(session=session, letter=letter):
+                price, volume, _ = profile_bars(session["day"], mode, read_candles(session["day"]))
+                pieces = list(zip(mp.split_bars(price, session["start"], letter), mp.split_bars(volume, session["start"], letter), mp.part_label(letter)))
+                if not all(piece[0] for piece in pieces):
+                    return []
+                built = [{**mp.build_day(part_price, part_volume, row, session["start"]), "kind": "part", "span": 1, "part": label,
                           "splitAt": letter, "date": session["date"], "day": session["day"], "start": session["start"],
                           "contract": session["contract"], "live": session["live"] and label.endswith("M")}
                          for part_price, part_volume, label in pieces]
-                parts[1]["ibHigh"] = parts[1]["ibLow"] = None                # the first hour belongs to the first part
+                built[1]["ibHigh"] = built[1]["ibLow"] = None                # the first hour belongs to the first part
+                return built
+            parts = memo(("split", mode, row, session["day"], letter), session["live"], split)
+            if parts:
                 parts[0]["rollover"] = session.get("rollover", False)
         entries += parts or [session]
         i += 1
@@ -1658,7 +1669,18 @@ async def market_profile(request):
             return today_candles
         start = mp.session_open(day)
         return store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_seconds)
-    entries, notes = (await asyncio.to_thread(apply_profile_layout, shown, merges, splits, mode, row, read_candles)
+    # Columns made of completed sessions are cached like the sessions themselves; one that includes today is rebuilt.
+    def memo(key, live, build):
+        covered = key[3] if isinstance(key[3], tuple) else (key[3],)
+        if live or today in covered:
+            return build()
+        hit = cache.get(key)
+        if hit and now - hit[0] < PROFILE_CACHE_SECONDS:
+            return hit[1]
+        value = build()
+        cache[key] = (now, value)
+        return value
+    entries, notes = (await asyncio.to_thread(apply_profile_layout, shown, merges, splits, mode, row, read_candles, memo)
                       if merges or splits else (shown, []))
     return json_response({"mode": mode, "row": row, "days": days, "sessions": shown, "entries": entries, "layoutNotes": notes,
                           "levels": levels, "month": month, "spot": spot,

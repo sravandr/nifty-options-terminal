@@ -146,6 +146,15 @@ class ProfileRouteTests(unittest.TestCase):
         data = body(self.get(mode="spot", row=10, days=7, split="2026-12-01:H"))   # the fixture day trades A and B only
         self.assertEqual([entry["kind"] for entry in data["entries"]], ["day", "day", "day"])
 
+    def test_merged_and_split_columns_of_past_sessions_are_cached_and_today_is_rebuilt(self):
+        query = dict(mode="spot", row=10, days=7, merge="2026-11-30,2026-12-01", split="2026-12-02:B")
+        first = body(self.get(**query))
+        with mock.patch.object(self.store, "candles_between", wraps=self.store.candles_between) as reads:
+            again = body(self.get(**query))
+        self.assertEqual({call.args[1] for call in reads.call_args_list}, {DAYS[2]})        # only today is read again
+        self.assertEqual(first["entries"], again["entries"])
+        self.assertEqual([entry["kind"] for entry in again["entries"]], ["composite", "part", "part"])
+
     def test_invalid_inputs_are_rejected(self):
         for query in ({"mode": "cash"}, {"row": 7}, {"days": 3}, {"before": "yesterday"}, {"split": "2026-12-01:Z"},
                       {"split": "2026-12-01:A"}, {"merge": "2026-11-30"}, {"merge": "yesterday,today"}):

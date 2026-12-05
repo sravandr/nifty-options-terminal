@@ -80,6 +80,24 @@ class BuildDayTests(unittest.TestCase):
         self.assertEqual(day["poor"], {"high": False, "low": True})
 
 
+class DevelopingPocTests(unittest.TestCase):
+    def test_the_poc_after_each_period_ends_at_the_session_poc(self):
+        bars = [bar(0, 100, 119), bar(30, 110, 129), bar(60, 110, 119), bar(90, 120, 139), bar(120, 120, 129), bar(150, 120, 129)]
+        day = mp.build_day(bars, [], 10, START)
+        # A: 100 and 110 tie, 100 is nearer the middle (109.5). B and C build 110. E ties 110 and 120 (middle 119.5): 110 holds. F takes 120.
+        self.assertEqual(day["pocPath"], [["A", 100], ["B", 110], ["C", 110], ["D", 110], ["E", 110], ["F", 120]])
+        self.assertEqual(day["pocPath"][-1][1], day["poc"])
+
+    def test_a_later_part_starts_at_its_own_first_letter(self):
+        bars = [bar(0, 100, 109), bar(30, 120, 129), bar(60, 120, 129)]
+        _, after = mp.split_bars(bars, START, "B")
+        self.assertEqual(mp.build_day(after, [], 10, START)["pocPath"], [["B", 120], ["C", 120]])
+
+    def test_a_composite_has_no_developing_poc(self):
+        bars = [bar(0, 100, 109), {**bar(0, 100, 119), "time": START + 86400}]
+        self.assertEqual(mp.build_day(bars, [], 10, START)["pocPath"], [])
+
+
 class CompositeTests(unittest.TestCase):
     def test_letters_from_several_sessions_each_count(self):
         next_start = START + 86400

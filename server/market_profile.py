@@ -78,6 +78,31 @@ def _bucket(price: float, row: int) -> int:
     return int(math.floor(price / row) * row)
 
 
+def _developing_poc(tpo: dict[int, set[tuple[int, int]]], price_bars: list[dict], row: int) -> list[list]:
+    """[letter, POC] after each period: the POC from that period's letters and all before, ties to the row nearest
+    the middle of the range so far (the session rule), so the last step is the session POC. Empty for a composite,
+    whose sessions reuse the letters."""
+    periods = sorted({period for held in tpo.values() for period in held})
+    if len({opened for opened, _ in periods}) != 1:
+        return []
+    extremes: dict[tuple[int, int], tuple[float, float]] = {}
+    for bar in price_bars:
+        opened = _bar_open(bar["time"])
+        key = (opened, _period(bar["time"], opened))
+        high, low = extremes.get(key, (bar["high"], bar["low"]))
+        extremes[key] = (max(high, bar["high"]), min(low, bar["low"]))
+    counts: dict[int, int] = {}
+    path, high, low = [], float("-inf"), float("inf")
+    for period in periods:
+        for price, held in tpo.items():
+            if period in held:
+                counts[price] = counts.get(price, 0) + 1
+        high, low = max(high, extremes[period][0]), min(low, extremes[period][1])
+        best = max(counts.values())
+        path.append([LETTERS[period[1]], _nearest_middle([price for price, count in counts.items() if count == best], (high + low) / 2, row)])
+    return path
+
+
 def _nearest_middle(candidates: list[int], middle: float, row: int) -> int:
     return min(candidates, key=lambda price: (abs(price + row / 2 - middle), price))
 
@@ -159,6 +184,7 @@ def build_day(price_bars: list[dict], volume_bars: list[dict], row: int, start: 
     best = max(counts.values())
     poc = _nearest_middle([price for price in prices if counts[price] == best], middle, row)
     val, vah = _value_area(counts, prices, poc)
+    poc_path = _developing_poc(tpo, price_bars, row)
     traded = {price: amount for price, amount in volume.items() if amount > 0}
     vpoc = _nearest_middle([price for price, amount in traded.items() if amount == max(traded.values())], middle, row) if traded else None
     # Structure: tails are 2+ single-letter rows at an extreme; a poor extreme has 2+ letters at the very edge.
@@ -191,7 +217,7 @@ def build_day(price_bars: list[dict], volume_bars: list[dict], row: int, start: 
         "rows": [{"price": price, "tpo": "".join(LETTERS[p] for _, p in sorted(tpo[price])), "volume": round(volume.get(price, 0))}
                  for price in reversed(prices)],
         "open": price_bars[0]["open"], "close": price_bars[-1]["close"], "high": high, "low": low,
-        "poc": poc, "vah": vah, "val": val, "vpoc": vpoc,
+        "poc": poc, "vah": vah, "val": val, "vpoc": vpoc, "pocPath": poc_path,
         "ibHigh": max(bar["high"] for bar in ib) if ib else None, "ibLow": min(bar["low"] for bar in ib) if ib else None,
         "tails": tails, "poor": poor, "singles": singles, "vwap": vwap,
         "minutes": len(price_bars), "totalVolume": round(sum(volume.values())),

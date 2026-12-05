@@ -10,7 +10,9 @@ const session = (d, low, extra = {}) => ({
   poc: low + 20, vah: low + 30, val: low + 10, vpoc: low + 20, ibHigh: low + 40, ibLow: low, contract: 'NSE:NIFTY26DECFUT',
   rows: [40, 30, 20, 10, 0].map(offset => ({ price: low + offset, tpo: offset === 20 ? 'ABCDE' : offset === 0 ? 'A' : 'ABC', volume: offset === 20 ? 900 : 100 })),
   tails: [], poor: { high: false, low: false }, singles: [], vwap: [[open(d), low + 20], [open(d) + 300, low + 22]],
-  minutes: 385, totalVolume: 1300, periods: 13, live: false, rollover: false, ...extra,
+  minutes: 385, totalVolume: 1300, periods: 13, live: false, rollover: false,
+  pocPath: [['M', low + 20]],                              // a step whose letter is not on the row: the line only
+  ...extra,
 });
 const data = {
   mode: 'spot', row: 10, days: 7, spot: 25135, hasEarlier: true, month: { label: 'Nov', high: 25500, low: 24000 },
@@ -119,6 +121,12 @@ test('the page loads, switches mode, changes settings and pages back', async () 
   assert.ok(requests.includes('/api/profile?mode=futures&row=20&days=10'), requests.join(' '));
   click('profile-earlier'); await settle();
   assert.ok(requests.some(url => url === '/api/profile?mode=futures&row=20&days=10&before=2026-12-01'), requests.join(' '));
+  // Developing POC: on by default, switched off in Chart settings and remembered.
+  assert.match(root.innerHTML, /class="mp-dpoc-line"/);
+  assert.match(root.innerHTML, /data-action="profile-poc-path" checked/);
+  root.listeners.get('change')[0]({ target: { dataset: { action: 'profile-poc-path' }, checked: false, matches: () => false } }); await settle();
+  assert.doesNotMatch(root.innerHTML, /class="mp-dpoc-line"/);
+  assert.match(stored.get('terminal.profile'), /"pocPath":false/);
   const zoom = root.innerHTML.match(/class="mp-zoom-value">(\d+)/)?.[1];
   click('profile-zoom', { value: '1' });
   assert.ok(Number(root.innerHTML.match(/class="mp-zoom-value">(\d+)/)[1]) > Number(zoom));

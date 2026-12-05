@@ -41,7 +41,7 @@ function spreadLetters(tpo) {
   return slots.join('').replace(/\s+$/, '');
 }
 
-export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx, splitView = new Set()} = {}) {
+export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx, splitView = new Set(), pocPath = true} = {}) {
   const sessions = data?.sessions || [], entries = data?.entries?.length ? data.entries : sessions;
   if (!sessions.length) return '';
   const row = data.row, {top, bottom, rows} = bounds(data), heads = [];
@@ -68,6 +68,9 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
     const asLetters = letters && charW >= font * .5, areaW = (composite ? longest : 13) * charW;
     const maxVol = Math.max(0, ...session.rows.map(item => item.volume || 0));
     const tpoCount = session.rows.reduce((sum, item) => sum + item.tpo.length, 0);
+    // Developing POC: the letter of each period at the row that was the POC after it.
+    const steps = pocPath && !composite ? (session.pocPath || []) : [], marks = new Map();
+    for (const [letter, price] of steps) marks.set(price, `${marks.get(price) || ''}${letter}`);
     out.push(`<line class="mp-sep" x1="${f1(x0)}" x2="${f1(x0)}" y1="0" y2="${height}"/>`);
     heads.push(`<line class="mp-sep" x1="${f1(x0)}" x2="${f1(x0)}" y1="0" y2="${HEAD_H}"/><text class="mp-date${session.live ? ' live' : ''}${composite ? ' composite' : ''}" x="${f1(x0 + 8)}" y="15">${esc(entryLabel(session))}</text>`);
     if (data.mode === 'futures' && session.rollover) heads.push(`<text class="mp-roll" x="${f1(x0 + w - 6)}" y="15" text-anchor="end">ROLL → ${esc((session.contract || '').slice(-6, -3))}</text>`);
@@ -81,7 +84,8 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
         out.push(`<rect class="mp-vol${item.price === session.vpoc ? ' vpoc' : ''}" x="${f1(x0 + 4)}" y="${f1(top_ + .5)}" width="${f1(Math.max(1, item.volume / maxVol * (volW - 4)))}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
       }
       const cls = `${inVa ? ' va' : ''}${poc ? ' poc' : ''}`, text = spread ? spreadLetters(item.tpo) : item.tpo;
-      if (asLetters) out.push(`<text class="mp-tpo${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(y(item.price) - (rowPx - font) / 2 - 1)}" font-size="${font}" textLength="${f1(text.length * charW)}"${spread ? ' xml:space="preserve"' : ''}>${esc(text)}</text>`);
+      const marked = marks.get(item.price) || '', body = marked ? [...text].map(letter => marked.includes(letter) ? `<tspan class="mp-dpoc">${letter}</tspan>` : esc(letter)).join('') : esc(text);
+      if (asLetters) out.push(`<text class="mp-tpo${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(y(item.price) - (rowPx - font) / 2 - 1)}" font-size="${font}" textLength="${f1(text.length * charW)}"${spread ? ' xml:space="preserve"' : ''}>${body}</text>`);
       else if (spread) {
         for (const letter of item.tpo) out.push(`<rect class="mp-block${cls}" x="${f1(letterX + 'ABCDEFGHIJKLM'.indexOf(letter) * charW)}" data-price="${item.price}" y="${f1(top_ + .5)}" width="${f1(Math.max(1, charW - .5))}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
       } else out.push(`<rect class="mp-block${cls}" x="${f1(letterX)}" data-price="${item.price}" y="${f1(top_ + .5)}" width="${f1(item.tpo.length * charW)}" height="${f1(Math.max(1, rowPx - 1))}"/>`);
@@ -96,6 +100,13 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
     const after = item => Math.min(letterX + ((spread ? spreadLetters(item?.tpo || '') : item?.tpo) || '').length * charW + 14, x0 + w - 44);
     if (session.poor?.high) out.push(`<text class="mp-poor" x="${f1(after(session.rows[0]))}" y="${f1(y(session.rows[0].price) - (rowPx - 9) / 2 - 1)}">poor high</text>`);
     if (session.poor?.low) out.push(`<text class="mp-poor" x="${f1(after(session.rows.at(-1)))}" y="${f1(y(session.rows.at(-1).price) - (rowPx - 9) / 2 - 1)}">poor low</text>`);
+    // The POC's path through the session, on a time scale across the letter area (A at the left, M at the right).
+    if (steps.length) {
+      const mid = price => y(price) - rowPx / 2, slot = letter => letterX + LETTERS.indexOf(letter) * (areaW / 13);
+      const points = steps.flatMap(([letter, price], i) => [[slot(letter), mid(price)], [i === steps.length - 1 ? slot(letter) + areaW / 13 : slot(steps[i + 1][0]), mid(price)]]);
+      const trail = steps.map(([letter, price]) => `${letter} ${num(price)}`).join(' → ');
+      out.push(`<polyline class="mp-dpoc-line" points="${points.map(([px, py]) => `${f1(px)},${f1(py)}`).join(' ')}"><title>Developing POC: ${esc(trail)}</title></polyline>`);
+    }
     // TPO count above the profile.
     out.push(`<text class="mp-count" x="${f1(letterX)}" y="${f1(Math.max(HEADER + 8, y(session.rows[0].price + row) - 4))}">TPOs: ${tpoCount}</text>`);
     // Open and close: small markers left and right of the letters.

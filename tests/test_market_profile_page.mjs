@@ -160,3 +160,27 @@ test('split view places each letter in its half-hour column', () => {
   const blocks = profileChart({ ...data, sessions: [data.sessions[0], day] }, { width: 1400, rowPx: 6, splitView: new Set([day.date]) });
   assert.equal((blocks.match(/class="mp-block[^"]*" x="[\d.]+" data-price="25120"/g) || []).length, 2);
 });
+
+test('developing POC: each step\'s letter is coloured on its row and a step line follows the POC through the session', () => {
+  // POC 25,030 after A and B, then 25,020 from C on (fixture rows: 25,030 'ABC', 25,020 'ABCDE').
+  const moving = { ...data.sessions[0], pocPath: [['A', 25030], ['B', 25030], ['C', 25020], ['D', 25020], ['E', 25020]] };
+  const svg = profileChart({ ...data, sessions: [moving] }, { width: 1400, rowPx: 12 });
+  const row = price => svg.match(new RegExp(`<text class="mp-tpo[^"]*" [^>]*data-price="${price}"[^>]*>(.*?)</text>`))[1];
+  assert.equal(row(25030), '<tspan class="mp-dpoc">A</tspan><tspan class="mp-dpoc">B</tspan>C');
+  assert.equal(row(25020), 'AB<tspan class="mp-dpoc">C</tspan><tspan class="mp-dpoc">D</tspan><tspan class="mp-dpoc">E</tspan>');
+  assert.equal(row(25040), 'ABC');
+  const line = svg.match(/<polyline class="mp-dpoc-line" points="([^"]+)"><title>([^<]+)<\/title>/);
+  assert.ok(line);
+  assert.equal(line[2], 'Developing POC: A 25,030 → B 25,030 → C 25,020 → D 25,020 → E 25,020');
+  const points = line[1].split(' ').map(pair => pair.split(',').map(Number));
+  assert.equal(points.length, 10);
+  assert.ok(points[4][1] > points[3][1]);                                          // C steps down a row
+  assert.ok(points.every((point, i) => i === 0 || point[0] >= points[i - 1][0]));  // time runs left to right
+  // Off: plain letters and no line. Composites have no developing POC.
+  const off = profileChart({ ...data, sessions: [moving] }, { width: 1400, rowPx: 12, pocPath: false });
+  assert.doesNotMatch(off, /mp-dpoc/);
+  const composite = profileChart({ ...data, sessions: [moving], entries: [{ ...moving, kind: 'composite', span: 1, dates: [moving.date], dateEnd: moving.date, starts: [moving.start] }] }, { width: 1400, rowPx: 12 });
+  assert.doesNotMatch(composite, /mp-dpoc/);
+  // Blocks (small rows) keep the line.
+  assert.match(profileChart({ ...data, sessions: [moving] }, { width: 1400, rowPx: 6 }), /mp-dpoc-line/);
+});

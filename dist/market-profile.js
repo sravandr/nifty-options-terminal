@@ -100,13 +100,6 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
     const after = item => Math.min(letterX + ((spread ? spreadLetters(item?.tpo || '') : item?.tpo) || '').length * charW + 14, x0 + w - 44);
     if (session.poor?.high) out.push(`<text class="mp-poor" x="${f1(after(session.rows[0]))}" y="${f1(y(session.rows[0].price) - (rowPx - 9) / 2 - 1)}">poor high</text>`);
     if (session.poor?.low) out.push(`<text class="mp-poor" x="${f1(after(session.rows.at(-1)))}" y="${f1(y(session.rows.at(-1).price) - (rowPx - 9) / 2 - 1)}">poor low</text>`);
-    // The POC's path through the session, on a time scale across the letter area (A at the left, M at the right).
-    if (steps.length) {
-      const mid = price => y(price) - rowPx / 2, slot = letter => letterX + LETTERS.indexOf(letter) * (areaW / 13);
-      const points = steps.flatMap(([letter, price], i) => [[slot(letter), mid(price)], [i === steps.length - 1 ? slot(letter) + areaW / 13 : slot(steps[i + 1][0]), mid(price)]]);
-      const trail = steps.map(([letter, price]) => `${letter} ${num(price)}`).join(' → ');
-      out.push(`<polyline class="mp-dpoc-line" points="${points.map(([px, py]) => `${f1(px)},${f1(py)}`).join(' ')}"><title>Developing POC: ${esc(trail)}</title></polyline>`);
-    }
     // TPO count above the profile.
     out.push(`<text class="mp-count" x="${f1(letterX)}" y="${f1(Math.max(HEADER + 8, y(session.rows[0].price + row) - 4))}">TPOs: ${tpoCount}</text>`);
     // Open and close: small markers left and right of the letters.
@@ -169,7 +162,7 @@ export function renderProfilePage({header, data, error, loading, prefs, width, r
     const notes = (data.layoutNotes || []).map(note => `<div class="mp-note">${esc(note)}</div>`).join('');
     body = `${notes}<div class="mp-scroll">${profileChart(data, {width, rowPx, splitView: spreadKeys(layout, data.entries?.length ? data.entries : data.sessions), pocPath: prefs.pocPath !== false})}</div>${profileMenuHtml(menu)}`;
   }
-  const chartPanel = `<section class="panel mp-panel${expanded ? ' panel-expanded' : ''}"><div class="feature-head"><div><span class="eyebrow">${source} · ROW ${prefs.row} PTS · ${prefs.days} SESSIONS</span><h2>Split profile</h2></div>${tools}</div>${body}<p class="panel-note">Letters are half-hour periods (A = 09:15 … M = 15:15–15:40). Shaded: value area (70% of TPOs); highlighted row: TPO POC; bars on the left: futures volume at price, orange = volume POC; blue line: session VWAP from futures; amber letters and line: the POC after each period (developing POC). Bars at the column edge mark tails; purple bands are single prints. Right-click (or long-press) a profile to split it by period, split it at a letter, or merge it with its neighbours; the layout is kept per date. Row size and the number of sessions are in Chart settings.</p></section>`;
+  const chartPanel = `<section class="panel mp-panel${expanded ? ' panel-expanded' : ''}"><div class="feature-head"><div><span class="eyebrow">${source} · ROW ${prefs.row} PTS · ${prefs.days} SESSIONS</span><h2>Split profile</h2></div>${tools}</div>${body}<p class="panel-note">Letters are half-hour periods (A = 09:15 … M = 15:15–15:40). Shaded: value area (70% of TPOs); highlighted row: TPO POC; bars on the left: futures volume at price, orange = volume POC; blue line: session VWAP from futures; amber letters: the POC after each period (developing POC). Bars at the column edge mark tails; purple bands are single prints. Right-click (or long-press) a profile to split it by period, split it at a letter, or merge it with its neighbours; the layout is kept per date. Row size and the number of sessions are in Chart settings.</p></section>`;
   const levels = data?.sessions?.length ? `<section class="panel mp-levels-card"><div class="feature-head"><div><span class="eyebrow">LATEST SESSION · LAST 20 SESSIONS</span><h2>Profile levels</h2></div></div>${profileLevelsTable(data.levels, {spot: data.spot})}<p class="panel-note">Naked POCs are earlier POCs no later session has traded through; poor highs and lows are flat extremes no later session has taken out. Distances are from the latest close${data.mode === 'spot' ? ' (spot)' : ' (futures)'}.</p></section>` : '';
   return `<div class="detail-page market-profile-page">${header}${chartPanel}${levels}</div>`;
 }

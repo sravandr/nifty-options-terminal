@@ -11,7 +11,7 @@ const session = (d, low, extra = {}) => ({
   rows: [40, 30, 20, 10, 0].map(offset => ({ price: low + offset, tpo: offset === 20 ? 'ABCDE' : offset === 0 ? 'A' : 'ABC', volume: offset === 20 ? 900 : 100 })),
   tails: [], poor: { high: false, low: false }, singles: [], vwap: [[open(d), low + 20], [open(d) + 300, low + 22]],
   minutes: 385, totalVolume: 1300, periods: 13, live: false, rollover: false,
-  pocPath: [['M', low + 20]],                              // a step whose letter is not on the row: the line only
+  pocPath: [['A', low + 40]],                              // A coloured on the top row
   ...extra,
 });
 const data = {
@@ -122,10 +122,10 @@ test('the page loads, switches mode, changes settings and pages back', async () 
   click('profile-earlier'); await settle();
   assert.ok(requests.some(url => url === '/api/profile?mode=futures&row=20&days=10&before=2026-12-01'), requests.join(' '));
   // Developing POC: on by default, switched off in Chart settings and remembered.
-  assert.match(root.innerHTML, /class="mp-dpoc-line"/);
+  assert.match(root.innerHTML, /<tspan class="mp-dpoc">A<\/tspan>/);
   assert.match(root.innerHTML, /data-action="profile-poc-path" checked/);
   root.listeners.get('change')[0]({ target: { dataset: { action: 'profile-poc-path' }, checked: false, matches: () => false } }); await settle();
-  assert.doesNotMatch(root.innerHTML, /class="mp-dpoc-line"/);
+  assert.doesNotMatch(root.innerHTML, /mp-dpoc/);
   assert.match(stored.get('terminal.profile'), /"pocPath":false/);
   const zoom = root.innerHTML.match(/class="mp-zoom-value">(\d+)/)?.[1];
   click('profile-zoom', { value: '1' });
@@ -157,7 +157,7 @@ test('every profile shows its TPO count', () => {
 });
 
 test('split view places each letter in its half-hour column', () => {
-  const day = { ...data.sessions[2], rows: [{ price: 25120, tpo: 'AE', volume: 10 }, { price: 25110, tpo: 'ABCDE', volume: 10 }] };
+  const day = { ...data.sessions[2], pocPath: [], rows: [{ price: 25120, tpo: 'AE', volume: 10 }, { price: 25110, tpo: 'ABCDE', volume: 10 }] };
   const packed = profileChart({ ...data, sessions: [data.sessions[0], day] }, { width: 1400, rowPx: 12 });
   const spread = profileChart({ ...data, sessions: [data.sessions[0], day] }, { width: 1400, rowPx: 12, splitView: new Set([day.date]) });
   assert.ok(texts(packed).includes('AE'));
@@ -169,7 +169,7 @@ test('split view places each letter in its half-hour column', () => {
   assert.equal((blocks.match(/class="mp-block[^"]*" x="[\d.]+" data-price="25120"/g) || []).length, 2);
 });
 
-test('developing POC: each step\'s letter is coloured on its row and a step line follows the POC through the session', () => {
+test('developing POC: each step\'s letter is coloured on its row; no line is drawn', () => {
   // POC 25,030 after A and B, then 25,020 from C on (fixture rows: 25,030 'ABC', 25,020 'ABCDE').
   const moving = { ...data.sessions[0], pocPath: [['A', 25030], ['B', 25030], ['C', 25020], ['D', 25020], ['E', 25020]] };
   const svg = profileChart({ ...data, sessions: [moving] }, { width: 1400, rowPx: 12 });
@@ -177,18 +177,10 @@ test('developing POC: each step\'s letter is coloured on its row and a step line
   assert.equal(row(25030), '<tspan class="mp-dpoc">A</tspan><tspan class="mp-dpoc">B</tspan>C');
   assert.equal(row(25020), 'AB<tspan class="mp-dpoc">C</tspan><tspan class="mp-dpoc">D</tspan><tspan class="mp-dpoc">E</tspan>');
   assert.equal(row(25040), 'ABC');
-  const line = svg.match(/<polyline class="mp-dpoc-line" points="([^"]+)"><title>([^<]+)<\/title>/);
-  assert.ok(line);
-  assert.equal(line[2], 'Developing POC: A 25,030 → B 25,030 → C 25,020 → D 25,020 → E 25,020');
-  const points = line[1].split(' ').map(pair => pair.split(',').map(Number));
-  assert.equal(points.length, 10);
-  assert.ok(points[4][1] > points[3][1]);                                          // C steps down a row
-  assert.ok(points.every((point, i) => i === 0 || point[0] >= points[i - 1][0]));  // time runs left to right
-  // Off: plain letters and no line. Composites have no developing POC.
+  assert.doesNotMatch(svg, /<polyline class="mp-dpoc/);
+  // Off: plain letters. Composites have no developing POC.
   const off = profileChart({ ...data, sessions: [moving] }, { width: 1400, rowPx: 12, pocPath: false });
   assert.doesNotMatch(off, /mp-dpoc/);
   const composite = profileChart({ ...data, sessions: [moving], entries: [{ ...moving, kind: 'composite', span: 1, dates: [moving.date], dateEnd: moving.date, starts: [moving.start] }] }, { width: 1400, rowPx: 12 });
   assert.doesNotMatch(composite, /mp-dpoc/);
-  // Blocks (small rows) keep the line.
-  assert.match(profileChart({ ...data, sessions: [moving] }, { width: 1400, rowPx: 6 }), /mp-dpoc-line/);
 });

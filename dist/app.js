@@ -469,7 +469,7 @@ const PROFILE_KEY='terminal.profile';
 const profilePrefs=(()=>{let saved={};try{saved=JSON.parse(localStorage.getItem(PROFILE_KEY)||'{}')||{}}catch{}
   return {mode:['spot','futures'].includes(saved.mode)?saved.mode:PROFILE_DEFAULTS.mode,row:PROFILE_ROWS.includes(saved.row)?saved.row:PROFILE_DEFAULTS.row,
     days:PROFILE_DAYS.includes(saved.days)?saved.days:PROFILE_DAYS.includes(PROFILE_DEFAULTS.days)?PROFILE_DEFAULTS.days:7,rowPx:PROFILE_ZOOMS.includes(saved.rowPx)?saved.rowPx:PROFILE_DEFAULTS.rowPx,pocPath:typeof saved.pocPath==='boolean'?saved.pocPath:PROFILE_DEFAULTS.pocPath}})();
-const profileData={data:null,error:null,loading:false,key:null,base:null,errorAt:0,befores:[],centred:null};
+const profileData={data:null,error:null,loading:false,key:null,base:null,errorAt:0,fetchedAt:0,befores:[],centred:null};
 function saveProfilePrefs(){try{localStorage.setItem(PROFILE_KEY,JSON.stringify(profilePrefs))}catch{}}
 const profileBefore=()=>profileData.befores.at(-1)||null;
 function profileBaseQuery(){const query=new URLSearchParams({mode:profilePrefs.mode,row:String(profilePrefs.row),days:String(profilePrefs.days)});const before=profileBefore();if(before)query.set('before',before);return query}
@@ -505,13 +505,19 @@ async function loadProfile(force=false){
   const base=profileBaseQuery().toString(),sameBase=profileData.base===base;
   profileData.loading=true;if(profileData.key!==key){if(!sameBase){profileData.data=null;profileData.centred=null}else if(profileData.centred===profileData.key)profileData.centred=key;profileData.error=null}profileData.key=key;profileData.base=base;
   try{const response=await fetch(`/api/profile?${key}`);if(!response.ok)throw new Error(`${response.status} ${await response.text()}`);
-    const data=await response.json();if(profileData.key===key){profileData.data=data;profileData.error=null}}
+    const data=await response.json();if(profileData.key===key){profileData.data=data;profileData.error=null;profileData.fetchedAt=Date.now()}}
   catch(error){if(profileData.key===key){profileData.error=error.message;profileData.errorAt=Date.now()}}
   finally{profileData.loading=false}
   if(getRoute()==='/market-profile')redrawProfile();
   if(profileQuery()!==key&&getRoute()==='/market-profile')loadProfile();               // the layout or range changed while this loaded
 }
-const profileTimer=setInterval(()=>{if(getRoute()==='/market-profile'&&marketStatus()?.market==='open'&&!profileBefore()&&!document.hidden)loadProfile(true)},60000);profileTimer.unref?.();
+// Refresh every 10 s while the page is open and visible on a live market (latest sessions only); nothing on other pages.
+// Coming back to the page, or to the browser tab, refreshes at once when the data is 10 s old.
+const PROFILE_REFRESH_MS=10000;
+const profileRefreshing=()=>getRoute()==='/market-profile'&&marketStatus()?.market==='open'&&!profileBefore()&&!document.hidden;
+const profileStale=()=>profileRefreshing()&&Date.now()-profileData.fetchedAt>=PROFILE_REFRESH_MS;
+const profileTimer=setInterval(()=>{if(profileRefreshing())loadProfile(true)},PROFILE_REFRESH_MS);profileTimer.unref?.();
+document.addEventListener('visibilitychange',()=>{if(profileStale())loadProfile(true)});
 // Strategies --------------------------------------------------------------------
 const setupBadge=()=>{const count=readyCount(marketStatus()?.setups);return `<b class="nav-badge" ${count?'':'hidden'} title="${count} setup${count===1?'':'s'} ready">${count||''}</b>`};
 const strategyData={log:null,logAt:0,journal:null,journalAt:0,loading:false,backtest:null,backtestDays:40,backtestTimer:null};
@@ -637,7 +643,7 @@ function render(){
   ensureVisibleHistory();
   if(route==='/gex')loadGexSession();
   if(route==='/analytics'){loadChainSession();loadStraddle();setupTape(state.draft['/analytics'].expiry)}
-  if(route==='/market-profile')loadProfile();
+  if(route==='/market-profile')loadProfile(route!==renderedRoute&&profileStale());
   if(route==='/strategies'){loadStrategyData();if(!strategyData.backtest||strategyData.backtest.running&&!strategyData.backtestTimer)loadBacktest(!strategyData.backtest)}
   // Same page: keep the reader's place, once sections filled in above have their final height. A new page starts at the top.
   if(scroll)restoreScroll(scroll);else if(renderedRoute!==null&&(window.scrollX||window.scrollY))window.scrollTo(0,0);renderedRoute=route;

@@ -152,10 +152,10 @@ test('pages render a pinned or selected contract that has no live data as dashes
 });
 
 // Step 7 (M11, L15) -------------------------------------------------------------
-test('the session is 09:15-15:40 IST in one browser module', async () => {
+test('the session is 09:15-15:40 IST before 7 Dec 2026 in one browser module', async () => {
   const session = await import('../dist/session.js');
   const at = (hh, mm) => Date.parse(`2026-11-13T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00+05:30`) / 1000;
-  assert.deepEqual([session.OPEN_MINUTE, session.CLOSE_MINUTE, session.SESSION_MINUTES], [555, 940, 385]);
+  assert.deepEqual([session.OPEN_MINUTE, session.closeMinute(at(12, 0)), session.sessionMinutes(at(12, 0))], [555, 940, 385]);
   assert.deepEqual([at(9, 14), at(9, 15), at(15, 39), at(15, 40)].map(session.inSession), [false, true, true, false]);
   assert.equal(session.istMinute(at(15, 39)), 939);
   assert.equal(session.bucketOf(at(15, 37), '5m'), at(15, 35));
@@ -173,7 +173,7 @@ test('the session is 09:15-15:40 IST in one browser module', async () => {
   assert.equal(sessionMinutesLeft(at(15, 35)), 5);
   assert.equal(sessionMinutesLeft(at(15, 40)), 0);
   assert.equal(sessionMinutesLeft(at(9, 14)), 0);
-  assert.equal(remainingDayRange(25000, 12, 385).move.toFixed(4), (25000 * .12 * Math.sqrt(1 / 252)).toFixed(4));
+  assert.equal(remainingDayRange(25000, 12, 390).move.toFixed(4), (25000 * .12 * Math.sqrt(1 / 252)).toFixed(4));
 });
 
 test('session VWAP uses 09:15-15:40 and ignores pre-open bars', async () => {

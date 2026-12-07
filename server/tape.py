@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from market_session import SESSION_MINUTES
+from market_session import session_minutes
 
 SPIKE_MULTIPLE = 2.0      # bucket volume vs the contract's average of earlier buckets
 SPIKE_LOOKBACK = 20       # earlier non-empty buckets averaged
@@ -38,7 +38,7 @@ def bucket_series(minutes: list[dict], start: int, span: int, columns: int) -> l
     weighted = traded = 0.0
     for bar in sorted(minutes, key=lambda item: item["time"]):
         t = int(bar["time"])
-        if t < start or t >= start + SESSION_MINUTES * 60:
+        if t < start or t >= start + session_minutes(start) * 60:
             continue
         index = (t - start) // span
         if index >= columns:
@@ -134,7 +134,7 @@ def build_tape(chain: dict, candles: dict[str, list[dict]], oi_series: list[tupl
     """
     span = minutes * 60
     last = max([start] + [int(bar["time"]) for bars in candles.values() for bar in bars])
-    horizon = min(max(now, last + 60), start + SESSION_MINUTES * 60)
+    horizon = min(max(now, last + 60), start + session_minutes(start) * 60)
     columns = max(1, -(-(horizon - start) // span))
     shown = {row["strike"] for row in strikes_around(chain, count)}
     broad = {side: {"spikes": [0] * columns, "traded": [0] * columns} for side in ("ce", "pe")}

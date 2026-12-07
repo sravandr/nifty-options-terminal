@@ -22,7 +22,7 @@ Without credentials, the local service serves the clearly marked demo interface.
 
 ## Session hours
 
-The session is **09:15–15:40 IST** on weekdays (the day ends with the closing session), 385 minutes. It is defined once, in `server/market_session.py` for the collector and `dist/session.js` for the browser; candles, chart buckets, bar countdowns, VWAP, the tape, breadth and every per-minute scaling (theta per trading minute, 1σ ranges) read it from there. Ticks and history outside the session create no candles, and candles saved outside it by earlier versions are ignored when read. Where a later section says 09:15–15:30 or 375 minutes, this definition applies.
+The session is **09:15–15:45 IST** on weekdays, 390 minutes, from 7 Dec 2026, when NSE cut the closing auction to 15:30–15:40 and NIFTY F&O (contracts not expiring that day) began trading until 15:45. Days before 7 Dec 2026 keep their 09:15–15:40 session (385 minutes), so saved history reads as before. It is defined once, in `server/market_session.py` for the collector and `dist/session.js` for the browser; candles, chart buckets, bar countdowns, VWAP, the tape, breadth and every per-minute scaling (theta per trading minute, 1σ ranges; the live readouts use today's 390 minutes) read it from there. On expiry day the expiring NIFTY options stop trading at 15:30, but their charts still run to 15:45. FYERS usually freezes NIFTY spot during the closing auction, so spot bars after 15:30 are typically flat. Ticks and history outside the session create no candles, and candles saved outside it by earlier versions are ignored when read. Where a later section says 09:15–15:30 or 375 minutes, this definition applies.
 
 ## Daily collection
 
@@ -114,7 +114,7 @@ The pure calculation registry in `dist/indicators.js` defines labels, input cons
 
 The **Market Profile** page draws a split profile of the latest sessions side by side on one shared price axis, so a level from last week lines up with today.
 
-- **Letters (TPO):** one letter per half-hour period that traded at a price row: A = 09:15–09:45 … M = 15:15–15:40 (M includes the closing session). Each row is labelled by its lower bound, so row 25,750 covers 25,750–25,759.99.
+- **Letters (TPO):** one letter per half-hour period that traded at a price row: A = 09:15–09:45 … M = 15:15–15:45 (15:15–15:40 before 7 Dec 2026; M includes the closing auction). Each row is labelled by its lower bound, so row 25,750 covers 25,750–25,759.99.
 - **Value area and POC:** the shaded box holds 70% of the TPOs, grown from the POC by adding the larger of the next two rows above or below. The highlighted row is the TPO POC. The left bars are futures volume at price; the orange bar is the volume POC.
 - **Structure:** green bars at a column edge are tails (two or more single-letter rows at the high or low); purple bands are single prints inside the range; "poor high"/"poor low" mark a flat extreme with two or more letters. Small markers show the open (left) and close (right). The blue line is that session's VWAP from futures.
 - **Developing POC (amber):** after each half hour the page works out the POC from the letters so far, using the same tie rule as the session POC. That period's letter is coloured amber on the row that was then the POC. The last step is the session POC (red row). Value moving steadily one way points to a trend day; a POC that stays put points to balance. Merged profiles have none, because their sessions reuse the letters; split parts each have their own. Turn it off in **Chart settings**.

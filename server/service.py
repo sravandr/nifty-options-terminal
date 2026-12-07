@@ -32,7 +32,7 @@ from indices import WATCH_INDICES, parse_index_quotes
 import market_profile as mp
 from news import NewsCache
 from setups import evaluate_setups, signal_outcome, summarize_signals
-from market_session import CLOSE_MINUTE, OPEN_MINUTE, is_session_time, session_bounds
+from market_session import OPEN_MINUTE, close_minute, is_session_time, session_bounds, session_minutes
 from store import CANDLE_FIELDS, Store, merge_candle
 from straddle import rolling_straddle
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
@@ -60,7 +60,7 @@ BREADTH_RETRY = 300             # a failed refresh retries within its quarter-ho
 def breadth_slot(now: datetime) -> str | None:
     """The clock-aligned 15-minute slot (09:15, 09:30 … 15:30 IST) containing `now`, or None outside the session."""
     minutes = now.hour * 60 + now.minute
-    if now.weekday() >= 5 or not OPEN_MINUTE <= minutes < CLOSE_MINUTE:
+    if now.weekday() >= 5 or not OPEN_MINUTE <= minutes < close_minute(now.timestamp()):
         return None
     start = OPEN_MINUTE + (minutes - OPEN_MINUTE) // 15 * 15
     return f"{now.date().isoformat()} {start // 60:02d}:{start % 60:02d}"
@@ -107,7 +107,7 @@ CLOCK_OFFSET_WINDOW = 60       # seconds a measured exchange-vs-PC clock offset 
 CLOCK_OFFSET_LIMIT = 120       # a larger difference is an old trade time, not a clock reading
 
 
-# A 1-minute candle is kept only inside the session (09:15-15:40 IST, see market_session).
+# A 1-minute candle is kept only inside the session (09:15-15:45 IST; 15:40 before 7 Dec 2026, see market_session).
 is_market_candle_time = is_session_time
 
 
@@ -1241,7 +1241,7 @@ class Collector:
         market_minutes = now.hour * 60 + now.minute
         slot = breadth_slot(now)
         if (not self.fyers or self.market != "open" or self.status_mode() != "live" or
-                not OPEN_MINUTE <= market_minutes < CLOSE_MINUTE or slot is None or
+                not OPEN_MINUTE <= market_minutes < close_minute(now.timestamp()) or slot is None or
                 slot == getattr(self, "breadth_slot_done", None) or
                 time.monotonic() < getattr(self, "breadth_retry_at", 0.0) or
                 self.chain_refreshing or self.history_audit_running):
@@ -1623,7 +1623,6 @@ async def market_profile(request):
     now = time.time()
     today = (int(now) + mp.IST_OFFSET) // 86400
     last_day = min(today, before - 1) if before is not None else today
-    session_seconds = (CLOSE_MINUTE - OPEN_MINUTE) * 60
     store = collector.store
     cache = collector.__dict__.setdefault("profile_cache", {})
     first = await asyncio.to_thread(store.first_candle_time, SPOT)
@@ -1635,9 +1634,9 @@ async def market_profile(request):
     today_session, today_candles = None, None
     today_open = mp.session_open(today)
     if last_day == today and mp.is_weekday_day(today) and now >= today_open:
-        candles = await asyncio.to_thread(store.candles_between, [SPOT] + mp.future_candidates(today), today_open, today_open + session_seconds)
-        today_candles = {symbol: collector.overlay_pending(symbol, bars, today_open, today_open + session_seconds) for symbol, bars in candles.items()}
-        today_session = await asyncio.to_thread(profile_session, today, mode, row, today_candles, now < today_open + session_seconds + 600)
+        candles = await asyncio.to_thread(store.candles_between, [SPOT] + mp.future_candidates(today), today_open, today_open + session_minutes(today_open) * 60)
+        today_candles = {symbol: collector.overlay_pending(symbol, bars, today_open, today_open + session_minutes(today_open) * 60) for symbol, bars in candles.items()}
+        today_session = await asyncio.to_thread(profile_session, today, mode, row, today_candles, now < today_open + session_minutes(today_open) * 60 + 600)
     month_start, month_end, month_name = mp.previous_month(last_day)
 
     def load(day):
@@ -1648,7 +1647,7 @@ async def market_profile(request):
         if hit and now - hit[0] < PROFILE_CACHE_SECONDS:
             return hit[1]
         start = mp.session_open(day)
-        session = profile_session(day, mode, row, store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_seconds), False)
+        session = profile_session(day, mode, row, store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_minutes(start) * 60), False)
         cache[key] = (now, session)
         return session
 
@@ -1668,7 +1667,7 @@ async def market_profile(request):
         if day == today and today_candles is not None:
             return today_candles
         start = mp.session_open(day)
-        return store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_seconds)
+        return store.candles_between([SPOT] + mp.future_candidates(day), start, start + session_minutes(start) * 60)
     # Columns made of completed sessions are cached like the sessions themselves; one that includes today is rebuilt.
     def memo(key, live, build):
         covered = key[3] if isinstance(key[3], tuple) else (key[3],)

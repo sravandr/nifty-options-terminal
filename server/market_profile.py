@@ -1,7 +1,7 @@
 """Market profile: TPO letters per half hour, volume at price, value area and profile structure.
 
-Pure functions over saved 1-minute candles. One session (09:15-15:40 IST) has 13 periods,
-A (09:15) to M (15:15-15:40, which includes the closing session). Prices are bucketed into rows
+Pure functions over saved 1-minute candles. One session (09:15-15:45 IST; 15:40 before 7 Dec 2026) has 13 periods,
+A (09:15) to M (15:15-15:45, which includes the closing auction). Prices are bucketed into rows
 of `row` points; a row is labelled by its lower bound, so row 25,750 covers 25,750-25,759.99.
 
 Volume always comes from NIFTY futures (the index itself has no traded volume). In spot mode the

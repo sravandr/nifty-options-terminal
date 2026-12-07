@@ -1,5 +1,6 @@
 // Market Profile page: split TPO profiles on one shared price axis, futures volume at price, and key levels.
 // Pure rendering: app.js fetches /api/profile and passes the payload, preferences and sizes.
+import { sessionMinutes } from './session.js';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const num = (value, digits = 0) => finite(value) ? new Intl.NumberFormat('en-IN', {minimumFractionDigits: 0, maximumFractionDigits: digits}).format(value) : '—';
@@ -10,7 +11,6 @@ export const PROFILE_ROWS = [5, 10, 20, 25];
 export const PROFILE_DAYS = [5, 7, 10];
 export const PROFILE_ZOOMS = [4, 6, 8, 10, 12, 14, 16, 20];
 export const PROFILE_DEFAULTS = {mode: 'spot', row: 10, days: 7, rowPx: 12, pocPath: true};
-const SESSION_SECONDS = 385 * 60;
 const MIN_COL = 170, AXIS = 64, HEADER = 8, FOOT = 10, HEAD_H = 22;
 const LETTER_ROWS = 9;                       // below this many pixels per row, letters become blocks
 
@@ -108,7 +108,7 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
     if (session.vwap?.length > 1) {
       // A composite's VWAP runs on across its sessions: each point sits in its own session's slice of the column.
       const starts = session.starts || [session.start];
-      const xOf = time => { let k = starts.length - 1; while (k > 0 && time < starts[k]) k--; return x0 + (k + (time - starts[k]) / SESSION_SECONDS) * colW; };
+      const xOf = time => { let k = starts.length - 1; while (k > 0 && time < starts[k]) k--; return x0 + (k + (time - starts[k]) / (sessionMinutes(starts[k]) * 60)) * colW; };
       out.push(`<polyline class="mp-vwap" points="${session.vwap.map(([time, value]) => `${f1(xOf(time))},${f1(y(value))}`).join(' ')}"><title>${composite ? 'VWAP anchored at the first merged session' : 'VWAP'}</title></polyline>`);
     }
     parts.push(`<g class="mp-day" data-index="${index}" data-key="${esc(entryKey(session))}" data-kind="${esc(session.kind || 'day')}" data-date="${esc(session.date)}" data-x0="${f1(x0)}" data-w="${f1(w)}" data-letter-x="${f1(letterX)}" data-char-w="${charW.toFixed(3)}" data-spread="${spread ? 1 : 0}">${out.join('')}</g>`);
@@ -162,7 +162,7 @@ export function renderProfilePage({header, data, error, loading, prefs, width, r
     const notes = (data.layoutNotes || []).map(note => `<div class="mp-note">${esc(note)}</div>`).join('');
     body = `${notes}<div class="mp-scroll">${profileChart(data, {width, rowPx, splitView: spreadKeys(layout, data.entries?.length ? data.entries : data.sessions), pocPath: prefs.pocPath !== false})}</div>${profileMenuHtml(menu)}`;
   }
-  const chartPanel = `<section class="panel mp-panel${expanded ? ' panel-expanded' : ''}"><div class="feature-head"><div><span class="eyebrow">${source} · ROW ${prefs.row} PTS · ${prefs.days} SESSIONS</span><h2>Split profile</h2></div>${tools}</div>${body}<p class="panel-note">Letters are half-hour periods (A = 09:15 … M = 15:15–15:40). Shaded: value area (70% of TPOs); highlighted row: TPO POC; bars on the left: futures volume at price, orange = volume POC; blue line: session VWAP from futures; amber letters: the POC after each period (developing POC). Bars at the column edge mark tails; purple bands are single prints. Right-click (or long-press) a profile to split it by period, split it at a letter, or merge it with its neighbours; the layout is kept per date. Row size and the number of sessions are in Chart settings.</p></section>`;
+  const chartPanel = `<section class="panel mp-panel${expanded ? ' panel-expanded' : ''}"><div class="feature-head"><div><span class="eyebrow">${source} · ROW ${prefs.row} PTS · ${prefs.days} SESSIONS</span><h2>Split profile</h2></div>${tools}</div>${body}<p class="panel-note">Letters are half-hour periods (A = 09:15 … M = 15:15–15:45; 15:40 before 7 Dec 2026). Shaded: value area (70% of TPOs); highlighted row: TPO POC; bars on the left: futures volume at price, orange = volume POC; blue line: session VWAP from futures; amber letters: the POC after each period (developing POC). Bars at the column edge mark tails; purple bands are single prints. Right-click (or long-press) a profile to split it by period, split it at a letter, or merge it with its neighbours; the layout is kept per date. Row size and the number of sessions are in Chart settings.</p></section>`;
   const levels = data?.sessions?.length ? `<section class="panel mp-levels-card"><div class="feature-head"><div><span class="eyebrow">LATEST SESSION · LAST 20 SESSIONS</span><h2>Profile levels</h2></div></div>${profileLevelsTable(data.levels, {spot: data.spot})}<p class="panel-note">Naked POCs are earlier POCs no later session has traded through; poor highs and lows are flat extremes no later session has taken out. Distances are from the latest close${data.mode === 'spot' ? ' (spot)' : ' (futures)'}.</p></section>` : '';
   return `<div class="detail-page market-profile-page">${header}${chartPanel}${levels}</div>`;
 }

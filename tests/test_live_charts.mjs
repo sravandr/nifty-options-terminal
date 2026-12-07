@@ -36,8 +36,8 @@ test('contract quality scores cost and responsiveness; premium response is repor
 
 test('theta hurdle compares 15 minutes of theta through delta with the 15-minute 1σ move', () => {
   const hurdle=thetaHurdle({theta:-60,delta:.5,iv:12},22800);
-  assert.ok(Math.abs(hurdle.points-60*15/385/.5)<1e-9);
-  assert.ok(Math.abs(hurdle.sigma-22800*.12*Math.sqrt(15/(252*385)))<1e-9);
+  assert.ok(Math.abs(hurdle.points-60*15/390/.5)<1e-9);
+  assert.ok(Math.abs(hurdle.sigma-22800*.12*Math.sqrt(15/(252*390)))<1e-9);
   assert.equal(thetaHurdle({theta:-60,delta:.5,iv:0},22800),null);
   assert.equal(thetaHurdle({theta:5,delta:.5,iv:12},22800),null);
 });

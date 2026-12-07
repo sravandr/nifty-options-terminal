@@ -1,6 +1,6 @@
 import { SPOT, candles, candleChangeIndex, compactAmount, fmt, gexSnapshot, marketStatus } from './data.js';
 import { createIndicatorRunner, sessionDay } from './indicators.js';
-import { CLOSE_MINUTE, OPEN_MINUTE, barCloseTime, frameSeconds, istMinute } from './session.js';
+import { OPEN_MINUTE, barCloseTime, closeMinute, frameSeconds, istMinute } from './session.js';
 export { barCloseTime };
 import { chartIndicatorSettings } from './indicator-settings.js';
 import { spotProfileSnapshot } from './oi-profile.js';
@@ -234,7 +234,7 @@ function draw(inst){
   const showFiveMinuteGuides=frame==='1m',showHourlyGuides=frame==='1m'||frame==='5m'||frame==='15m';
   if(showFiveMinuteGuides||showHourlyGuides){
     visible.forEach((point,j)=>{
-      const minute=istMinute(point.time);if(minute<OPEN_MINUTE||minute>CLOSE_MINUTE)return;
+      const minute=istMinute(point.time);if(minute<OPEN_MINUTE||minute>closeMinute(point.time))return;
       const fromOpen=minute-OPEN_MINUTE,isFive=showFiveMinuteGuides&&fromOpen%5===0,isHour=showHourlyGuides&&fromOpen%60===0;
       if(!isFive&&!isHour)return;
       const x=xOf(s+j);ctx.save();ctx.strokeStyle=isHour?c.guideHour:c.guide5;ctx.globalAlpha=isHour ? 0.46 : 0.28;ctx.lineWidth=isHour?1.35:1;

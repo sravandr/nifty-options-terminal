@@ -285,7 +285,7 @@ class CandleMergeTests(unittest.TestCase):
 
 
 class SessionCalendarTests(unittest.TestCase):
-    """Step 7 (M11): the session is 09:15-15:40 IST on weekdays, defined once."""
+    """Step 7 (M11): the session is 09:15-15:40 IST on weekdays before 7 Dec 2026, defined once."""
 
     @staticmethod
     def at(hour, minute, day=13):
@@ -293,7 +293,7 @@ class SessionCalendarTests(unittest.TestCase):
 
     def test_session_minutes_and_bounds(self):
         import market_session as session
-        self.assertEqual((session.OPEN_MINUTE, session.CLOSE_MINUTE, session.SESSION_MINUTES), (555, 940, 385))
+        self.assertEqual((session.OPEN_MINUTE, session.close_minute(self.at(12, 0)), session.session_minutes(self.at(12, 0))), (555, 940, 385))
         self.assertFalse(session.is_session_time(self.at(9, 14)))
         self.assertTrue(session.is_session_time(self.at(9, 15)))
         self.assertTrue(session.is_session_time(self.at(15, 39)))
@@ -305,7 +305,9 @@ class SessionCalendarTests(unittest.TestCase):
         import analytics, backtest, setups, store, tape
         self.assertIs(store.session_bounds, session.session_bounds)
         self.assertIs(service.is_market_candle_time, session.is_session_time)
-        self.assertEqual({setups.SESSION_MINUTES, tape.SESSION_MINUTES, analytics.SESSION_MINUTES}, {385})
+        self.assertIs(analytics.session_bounds, session.session_bounds)
+        self.assertIs(setups.session_bounds, session.session_bounds)
+        self.assertIs(tape.session_minutes, session.session_minutes)
         self.assertEqual(backtest.day_bounds(datetime(2026, 11, 13).date()), (self.at(9, 15), self.at(15, 40)))
 
     def test_pre_open_ticks_make_no_candle_and_closing_session_ticks_do(self):

@@ -12,7 +12,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from analytics import FUTURE_LOOKBACK_DAYS, _completed, _daily_sessions, _ema, _number, volume_baseline
-from market_session import SESSION_MINUTES, minute_of_day as _minute_of_day, session_start
+from market_session import minute_of_day as _minute_of_day, session_bounds, session_minutes
 
 IST = ZoneInfo("Asia/Kolkata")
 BUYER_START, BUYER_END = 9 * 60 + 20, 14 * 60 + 45   # avoid the first 5 minutes and the last 45
@@ -105,8 +105,8 @@ class Context:
     def __init__(self, spot_1m: list[dict], future_1m: list[dict], chain: dict | None,
                  direction: dict | None, now: int):
         self.now = now
-        self.start = start = session_start(now)
-        self.end = start + SESSION_MINUTES * 60
+        self.start, self.end = session_bounds(now)
+        start = self.start
         in_session = lambda bar: start <= int(bar["time"]) < self.end and int(bar["time"]) + 60 <= now
         self.spot_today = [bar for bar in spot_1m if in_session(bar)]
         self.future_today = [bar for bar in future_1m if in_session(bar)]
@@ -143,7 +143,7 @@ class Context:
         self.chain = chain
         self.scores = _factor_scores(direction)
         iv = _number(((chain or {}).get("analytics") or {}).get("atmIv"), 0)
-        self.sigma30 = self.spot * iv / 100 * math.sqrt(30 / (252 * SESSION_MINUTES)) if self.spot and iv > 0 else None
+        self.sigma30 = self.spot * iv / 100 * math.sqrt(30 / (252 * session_minutes(start))) if self.spot and iv > 0 else None
         try:
             expiry = datetime.strptime((chain or {}).get("expiry", ""), "%d %b %Y").date()
         except ValueError:

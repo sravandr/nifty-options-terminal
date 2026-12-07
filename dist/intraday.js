@@ -1,7 +1,7 @@
 // Intraday option analytics from FYERS socket order flow and saved chain snapshots.
 // Every value here is a market measurement or a heuristic, not a trade signal.
 import { ATM, FUTURE, SPOT, compactAmount, fmt, marketStatus, optionQuote } from './data.js';
-import { CLOSE_MINUTE, OPEN_MINUTE, SESSION_MINUTES, sessionOpen } from './session.js';
+import { OPEN_MINUTE, SESSION_MINUTES, closeMinute, sessionMinutes, sessionOpen } from './session.js';
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 // K / L / Cr (en-IN's compact notation writes thousands as "T", which reads like trillion).
@@ -12,7 +12,6 @@ const signed = (value, digits = 1, suffix = '') => finite(value) ? `${value > 0 
 const signedCompact = value => finite(value) && value !== 0 ? `${value > 0 ? '+' : '−'}${compact.format(Math.abs(value))}` : finite(value) ? '0' : '—';
 const tone = value => !finite(value) || value === 0 ? '' : value > 0 ? 'positive' : 'negative';
 const clock = seconds => new Date(seconds * 1000).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
-const SESSION_CLOSE = CLOSE_MINUTE;
 const TRADING_MINUTES = SESSION_MINUTES;
 
 /** Why a quote's last price should not be read as current ('' when it looks fine). */
@@ -30,8 +29,9 @@ export function staleQuote(quote) {
 export function sessionMinutesLeft(now = Date.now() / 1000) {
   const local = new Date((now + 19800) * 1000), minute = local.getUTCHours() * 60 + local.getUTCMinutes() + local.getUTCSeconds() / 60;
   const day = local.getUTCDay();
-  if (day === 0 || day === 6 || minute < OPEN_MINUTE || minute >= SESSION_CLOSE) return 0;
-  return SESSION_CLOSE - minute;
+  const close = closeMinute(now);
+  if (day === 0 || day === 6 || minute < OPEN_MINUTE || minute >= close) return 0;
+  return close - minute;
 }
 
 /** One-standard-deviation spot range for the rest of today's session from annualized ATM IV. */
@@ -109,7 +109,7 @@ export function renderLiveFlow({ expiry, ce, pe }, now = Date.now() / 1000) {
 }
 
 /**
- * Each series over the latest session only (the IST day of the first series' last bar, 09:15-15:40),
+ * Each series over the latest session only (the IST day of the first series' last bar, 09:15 to that day's close),
  * indexed to 100 at that series' own first bar of the session. A series with no bar that day has
  * no points and a null change.
  */
@@ -118,7 +118,7 @@ export function sessionResponse(seriesByName) {
   if (!last) return { start: null, lines: names.map(name => ({ name, points: [], change: null })) };
   const start = sessionOpen(last.time);
   const lines = names.map(name => {
-    const bars = (seriesByName[name] || []).filter(bar => bar.time >= start && bar.time < start + SESSION_MINUTES * 60);
+    const bars = (seriesByName[name] || []).filter(bar => bar.time >= start && bar.time < start + sessionMinutes(start) * 60);
     const base = bars[0]?.close;
     if (!(base > 0)) return { name, points: [], change: null };
     return { name, points: bars.map(bar => ({ time: bar.time, value: bar.close / base * 100 })), change: (bars.at(-1).close / base - 1) * 100 };

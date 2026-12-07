@@ -12,7 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from analytics import SUMMARY_VERSION, chain_summary
-from market_session import CLOSE_MINUTE, IST_OFFSET, OPEN_MINUTE, session_bounds  # noqa: F401  (session_bounds is re-exported)
+from market_session import IST_OFFSET, OPEN_MINUTE, close_seconds_sql, session_bounds  # noqa: F401  (session_bounds is re-exported)
 
 IST = ZoneInfo("Asia/Kolkata")
 COMPRESSION_LEVEL = 6
@@ -267,15 +267,15 @@ class Store:
     def saved_dates(self, expiry: str, since: int) -> list[str]:
         """IST trading dates with saved chains for this expiry since `since`.
 
-        A day counts only with at least two snapshots inside the session (09:15–15:40 IST), so the single
+        A day counts only with at least two snapshots inside the session (09:15 to the day's close), so the single
         start-up snapshot a collector saves on a weekend or holiday never becomes a session.
         """
         with self.connect() as db:
             return [row[0] for row in db.execute(
                 "SELECT date(observed_at,'unixepoch','+330 minutes') AS day FROM chain_snapshots "
-                "WHERE expiry=? AND observed_at>=? AND (observed_at+?)%86400 BETWEEN ? AND ? "
+                f"WHERE expiry=? AND observed_at>=? AND (observed_at+?)%86400 BETWEEN ? AND {close_seconds_sql('observed_at')} "
                 "GROUP BY day HAVING COUNT(*)>=2 ORDER BY day",
-                (expiry, since, IST_OFFSET, OPEN_MINUTE * 60, CLOSE_MINUTE * 60))]
+                (expiry, since, IST_OFFSET, OPEN_MINUTE * 60))]
 
     def known_expiries(self) -> list[str]:
         with self.connect() as db:

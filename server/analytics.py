@@ -29,16 +29,35 @@ def _optional(value):
     return result if math.isfinite(result) else None
 
 
-SUMMARY_VERSION = 3
+IST = ZoneInfo("Asia/Kolkata")
+SUMMARY_VERSION = 4  # 4: GEX coverage, net-to-gross and regime
 SUMMARY_OI_STRIKES = 20  # per-strike OI kept in each summary row: ATM ± this many strikes
+
+
+# Expiring NSE index options stop trading at 15:30 IST, and their final settlement price is the
+# index VWAP over 15:00–15:30. That holds from 7 Dec 2026 too: only non-expiring contracts now
+# trade until 15:45. So the option clock still ends at 15:30 even though the session closes later.
+EXPIRY_CLOCK = (15, 30)
+# Smallest time to expiry the gamma model uses: 5 minutes. A 1-hour floor understated ATM gamma
+# for the whole last hour of expiry day, when it peaks. The floor only keeps the formula finite.
+MIN_YEARS = 5 / (60 * 24 * 365.25)
+IV_MIN, IV_MAX = 1.0, 500.0     # FYERS IV is in percent; outside this range it is a bad print, not a market
+COVERAGE_BAND = .05             # coverage is measured on strikes within ±5% of spot
+COVERAGE_MIN_PCT = 98.0         # legs with their own usable IV must hold this share of the estimated |GEX|
+MIXED_NET_TO_GROSS = .10        # below this, net GEX is a small residual of two large opposite books
 
 
 def years_to_expiry(expiry: str, at: float) -> float:
     try:
-        expiry_day = datetime.strptime(expiry, "%d %b %Y").replace(hour=15, minute=30, tzinfo=ZoneInfo("Asia/Kolkata"))
-        return max((expiry_day.timestamp() - at) / 31557600, 1 / (365 * 24))
+        hour, minute = EXPIRY_CLOCK
+        expiry_day = datetime.strptime(expiry, "%d %b %Y").replace(hour=hour, minute=minute, tzinfo=ZoneInfo("Asia/Kolkata"))
+        return max((expiry_day.timestamp() - at) / 31557600, MIN_YEARS)
     except ValueError:
         return 7 / 365
+
+
+def _iv_ok(iv: float) -> bool:
+    return IV_MIN <= iv <= IV_MAX
 
 
 def _max_pain(rows: list[dict]):
@@ -105,6 +124,15 @@ def chain_summary(chain: dict) -> dict:
     profile = gex.get("profile") or []
     levels = {item.get("tone"): item.get("value") for item in gex.get("levels") or []}
     gex_ok = bool(profile) and all(tone in levels for tone in ("call", "put", "spot"))
+    coverage = gex.get("coverage")
+    if coverage is None and gex_ok and chain.get("spot") and chain.get("expiry") and chain.get("observedAt"):
+        # Snapshots saved before coverage existed: measure it from the saved rows.
+        coverage = gex_coverage(rows, chain["spot"], years_to_expiry(chain["expiry"], chain["observedAt"]))
+    if "regime" in gex:
+        net_to_gross, regime = gex.get("netToGross"), gex.get("regime")
+    else:
+        net_to_gross, regime = gex_regime(sum(p["net"] for p in profile),
+                                          sum(abs(p["call"]) + abs(p["put"]) for p in profile))
     near_ce, near_pe = analytics.get("nearCeOiChange"), analytics.get("nearPeOiChange")
     # OI "walls": strikes holding the most call and put open interest.
     max_ce = max(rows, key=lambda row: row["ce"].get("oi", 0), default=None)
@@ -124,6 +152,9 @@ def chain_summary(chain: dict) -> dict:
             "atmIv": analytics.get("atmIv") or None, "straddle": straddle, "maxPain": max_pain,
             "gexOk": gex_ok, "callWall": levels.get("call"), "putWall": levels.get("put"),
             "gexSpot": levels.get("spot"), "flip": levels.get("flip"),
+            "gexCoverage": (coverage or {}).get("pct"),
+            "gexCoverageOk": (coverage or {}).get("ok") if coverage else None,
+            "netToGross": net_to_gross if gex_ok else None, "regime": regime if gex_ok else None,
             "callGex": round(sum(p["call"] for p in profile), 2) if gex_ok else None,
             "putGex": round(sum(p["put"] for p in profile), 2) if gex_ok else None,
             "netGex": round(sum(p["net"] for p in profile), 2) if gex_ok else None}
@@ -167,7 +198,7 @@ def normalize_chain(response: dict, expiry: str, observed_at: int, lot_size: int
     for row in rows:
         for side in ("ce", "pe"):
             leg = row[side]
-            if leg["iv"] > 0:
+            if _iv_ok(leg["iv"]):
                 leg["gamma"] = round(_gamma(row["strike"], spot, leg["iv"], years), 8)
     gex = gex_model(rows, spot, expiry, lot_size, observed_at)
     near = [r for r in rows if abs(r["strike"] - atm) <= 100]
@@ -232,23 +263,30 @@ def gex_model(rows: list[dict], spot: float, expiry: str, lot_size: int = 1,
         # gamma is computed directly. Rescaling a rounded gamma by a ratio of tiny gammas could
         # produce 0 × inf = NaN for deep strikes near expiry. Legs without IV carry no exposure.
         leg = row[side]
-        if leg["iv"] <= 0:
+        if not _iv_ok(leg["iv"]):
             return 0.0
         return _gamma(row["strike"], scenario, leg["iv"], years) * leg["oi"] * lot_size * scenario * scenario * .01
 
+    coverage = gex_coverage(rows, spot, years)
     if any(not any(row[side]["gamma"] > 0 and row[side]["oi"] > 0 for row in rows)
            for side in ("ce", "pe")):
-        return {"levels": [], "profile": [], "curve": [], "flip": None,
+        return {"levels": [], "profile": [], "curve": [], "flip": None, "coverage": coverage,
+                "netToGross": None, "regime": None,
                 "method": "GEX unavailable: FYERS supplied no positive gamma and OI pairs for both option sides."}
 
     profile = []
+    net_total = gross_total = 0.0
     for row in rows:
         call = exposure(row, "ce", spot)
         put = -exposure(row, "pe", spot)
+        net_total += call + put
+        gross_total += abs(call) + abs(put)
         profile.append({"strike": row["strike"], "call": round(call, 2),
                         "put": round(put, 2), "net": round(call + put, 2)})
     if not profile:
         return {"levels": [], "profile": [], "method": ""}
+    net_to_gross, regime = gex_regime(net_total, gross_total)
+    dex = dex_model(rows, spot, years)
     call_wall = max(profile, key=lambda p: p["call"])["strike"]
     put_wall = min(profile, key=lambda p: p["put"])["strike"]
     lo, hi = profile[0]["strike"], profile[-1]["strike"]
@@ -270,10 +308,94 @@ def gex_model(rows: list[dict], spot: float, expiry: str, lot_size: int = 1,
     levels.append({"label": "PUT WALL", "value": put_wall, "tone": "put"})
     return {"levels": levels, "profile": profile, "flip": flip,
             "curve": [{"spot": round(x, 1), "net": round(y, 2)} for x, y in samples],
+            "coverage": coverage, "netToGross": net_to_gross, "regime": regime, "dex": dex,
             "method": "Estimated: CE gamma × OI − PE gamma × OI, scaled to a 1% spot move. "
                       "Gamma is recomputed from FYERS IV because FYERS rounds gamma to 3 decimals. "
+                      "Legs with IV outside 1–500% carry no exposure; coverage is the share of the "
+                      "estimated |GEX| within ±5% of spot held by legs with their own usable IV. "
                       "Walls are largest side exposures. Flip uses constant IV, zero interest "
                       "and Black–Scholes gamma rescaling; dealer positioning is unknown."}
+
+
+def _delta(strike: float, spot: float, iv: float, years: float, side: str) -> float:
+    """Zero-rate Black–Scholes delta: N(d1) for a call, N(d1) − 1 for a put."""
+    volatility = iv / 100
+    d1 = (math.log(spot / strike) + .5 * volatility * volatility * years) / (volatility * math.sqrt(years))
+    call = .5 * (1 + math.erf(d1 / math.sqrt(2)))
+    return call if side == "ce" else call - 1
+
+
+def dex_model(rows: list[dict], spot: float, years: float) -> dict | None:
+    """Delta exposure from open interest: delta × OI × spot, in rupees of NIFTY.
+
+    Same IV, clock and zero-rate assumption as the GEX model; legs without usable IV are left out.
+    A put's delta is negative, so net = call delta exposure − put delta exposure, with no extra sign
+    flip. It sizes the open positions' delta at today's price; it is not a flow measure and says
+    nothing about who holds them.
+    """
+    if spot <= 0 or years <= 0:
+        return None
+    call = put = 0.0
+    for row in rows:
+        for side in ("ce", "pe"):
+            leg = row[side]
+            if leg.get("oi", 0) <= 0 or not _iv_ok(leg.get("iv", 0)):
+                continue
+            size = _delta(row["strike"], spot, leg["iv"], years, side) * leg["oi"] * spot
+            if side == "ce":
+                call += size
+            else:
+                put += size
+    return {"net": round(call + put, 2), "call": round(call, 2), "put": round(abs(put), 2)}
+
+
+def gex_regime(net: float, gross: float) -> tuple[float | None, str | None]:
+    """(|net| / gross, regime). Regime is "mixed" when net is under 10% of gross: the call and put
+    sides then offset more than 9 to 1, so the sign of net is a small residual, not a regime."""
+    if gross <= 0:
+        return None, None
+    ratio = abs(net) / gross
+    regime = "mixed" if ratio < MIXED_NET_TO_GROSS else "positive" if net > 0 else "negative"
+    return round(ratio, 4), regime
+
+
+def gex_coverage(rows: list[dict], spot: float, years: float, band: float = COVERAGE_BAND) -> dict:
+    """Share of the estimated |GEX| within ±band of spot held by legs with their own usable IV.
+
+    A leg with OI but no usable IV carries no exposure in the model. Its exposure is estimated here
+    with the IV of the nearest strike of the same side that has one (else of either side), so a
+    missing near-the-money IV weighs far more than a missing deep one. Zero OI carries no exposure.
+    A leg with OI and no IV anywhere to borrow leaves the share unknown (pct None, ok False).
+    """
+    donors = {side: [(row["strike"], row[side]["iv"]) for row in rows if _iv_ok(row[side].get("iv", 0))]
+              for side in ("ce", "pe")}
+    either = donors["ce"] + donors["pe"]
+    total = held = 0.0
+    estimated = left_out = 0
+    for row in rows:
+        if spot <= 0 or abs(row["strike"] / spot - 1) > band + 1e-12:
+            continue
+        for side in ("ce", "pe"):
+            leg = row[side]
+            if leg.get("oi", 0) <= 0:
+                continue
+            if _iv_ok(leg.get("iv", 0)):
+                size = _gamma(row["strike"], spot, leg["iv"], years) * leg["oi"]
+                total += size
+                held += size
+                continue
+            pool = donors[side] or either
+            if not pool:
+                left_out += 1
+                continue
+            iv = min(pool, key=lambda donor: (abs(donor[0] - row["strike"]), donor[0]))[1]
+            total += _gamma(row["strike"], spot, iv, years) * leg["oi"]
+            estimated += 1
+    ratio = held / total if total > 0 and not left_out else None
+    pct = round(100 * ratio, 2) if ratio is not None else None
+    return {"pct": pct, "ok": ratio is not None and ratio * 100 >= COVERAGE_MIN_PCT,
+            "minPct": COVERAGE_MIN_PCT, "bandPct": round(band * 100, 1),
+            "estimated": estimated, "leftOut": left_out}
 
 
 FACTOR_WEIGHTS = {"trend": .30, "vwap": .20, "volume": .20,
@@ -620,7 +742,9 @@ def _lite(chain: dict) -> dict:
             "atmIv": (chain.get("analytics") or {}).get("atmIv"),
             "rows": {row["strike"]: (row["ce"]["oi"], row["pe"]["oi"], row["ce"]["iv"], row["pe"]["iv"],
                                      row["ce"]["ltp"], row["pe"]["ltp"],
-                                     row["ce"].get("volume", 0), row["pe"].get("volume", 0))
+                                     row["ce"].get("volume", 0), row["pe"].get("volume", 0),
+                                     row["ce"].get("bid", 0), row["ce"].get("ask", 0),
+                                     row["pe"].get("bid", 0), row["pe"].get("ask", 0))
                      for row in chain.get("rows") or []}}
 
 
@@ -639,11 +763,14 @@ def _profile_base(lite: dict | None, atm, strikes: int = 25) -> dict | None:
 
 
 def intraday_context(chain: dict, opening: dict | None, earlier: dict | None, strikes: int = 10,
-                     previous: dict | None = None) -> dict:
+                     previous: dict | None = None, iv_anchor: dict | None = None,
+                     em_anchor: dict | None = None) -> dict:
     """OI added or cut since the session's first snapshot and over the recent window,
-    IV change since the open, and the current ATM straddle's opening price.
+    IV change since the open, the current ATM straddle's opening price, vol drift and the
+    expiry-day expected move.
 
-    opening/earlier are _lite() snapshots of the same expiry and session.
+    opening/earlier/previous are _lite() snapshots of the same expiry and session; iv_anchor and
+    em_anchor are the first snapshots from 09:45 usable for vol drift and the expected move.
     """
     current = _lite(chain)
     opening = opening or current
@@ -676,9 +803,119 @@ def intraday_context(chain: dict, opening: dict | None, earlier: dict | None, st
             "atmIvDay": round(current["atmIv"] - opening["atmIv"], 2)
                         if current["atmIv"] and opening["atmIv"] else None,
             "straddleOpen": straddle_open, "straddleStrike": atm, "rows": rows,
+            "volDrift": vol_drift(current, iv_anchor),
+            "expectedMove": expected_move(current, em_anchor, chain.get("expiry") or ""),
             # Baselines for the spot-profile change markers: previous snapshot, ~30 min, session open.
             "bases": {"prev": _profile_base(previous, atm), "window": _profile_base(earlier, atm),
                       "open": _profile_base(opening, atm)},
             "top": {"ceAddWindow": top("ceWindow", True), "peAddWindow": top("peWindow", True),
                     "ceCutWindow": top("ceWindow", False), "peCutWindow": top("peWindow", False),
                     "ceAddDay": top("ceDay", True), "peAddDay": top("peDay", True)}}
+
+
+# Vol drift and expected move ----------------------------------------------------
+# Both are measured from a fixed reference: the first usable snapshot from 09:45 IST, 30 minutes
+# after the open (Edge GEX Lab uses 10:00 New York, the same offset), so the opening auction and
+# the first half hour's quote noise do not set the baseline.
+ANCHOR_CLOCK = (9, 45)
+VOL_DRIFT_BAND = .05             # strikes bracketing spot, and the usable IVs counted, lie within ±5% of spot
+VOL_DRIFT_MIN_USABLE = 4         # fewer usable CE + PE IVs in that band: unavailable, never a guess
+VOL_DRIFT_FLAT_MIN_PTS = .5      # flat while |change| < max(0.5 vol point, 5% of the reference IV)
+VOL_DRIFT_FLAT_REL = .05
+EM_MAX_SPREAD = .25              # a straddle leg's (ask − bid) may be at most 25% of its mid
+
+
+def anchor_time(at: float) -> int:
+    """09:45 IST on the session day of `at`."""
+    day = datetime.fromtimestamp(at, IST)
+    return int(day.replace(hour=ANCHOR_CLOCK[0], minute=ANCHOR_CLOCK[1], second=0, microsecond=0).timestamp())
+
+
+def atm_iv_at_spot(lite: dict | None) -> float | None:
+    """ATM IV interpolated in strike between the two strikes bracketing spot.
+
+    A strike's IV is the mean of its usable CE and PE IVs (1–500%). Unlike analytics.atmIv (the ATM
+    strike's own IV) it does not jump when spot crosses to a new ATM strike.
+    """
+    spot = (lite or {}).get("spot")
+    if not spot:
+        return None
+    band = [(strike, values) for strike, values in lite["rows"].items() if abs(strike / spot - 1) <= VOL_DRIFT_BAND]
+    if sum(_iv_ok(values[2]) + _iv_ok(values[3]) for _, values in band) < VOL_DRIFT_MIN_USABLE:
+        return None
+    priced = []
+    for strike, values in sorted(band):
+        ivs = [iv for iv in (values[2], values[3]) if _iv_ok(iv)]
+        if ivs:
+            priced.append((strike, sum(ivs) / len(ivs)))
+    below = [item for item in priced if item[0] <= spot]
+    above = [item for item in priced if item[0] >= spot]
+    if not below or not above:
+        return None
+    (k0, iv0), (k1, iv1) = below[-1], above[0]
+    return iv0 if k0 == k1 else iv0 + (iv1 - iv0) * (spot - k0) / (k1 - k0)
+
+
+def vol_drift(current: dict, anchor: dict | None) -> dict:
+    """Is ATM IV rising or falling since 09:45? Change in vol points, label against a relative band."""
+    if anchor is None:
+        return {"label": None, "reason": "Measured from the first usable snapshot from 09:45 IST."}
+    reference, now = atm_iv_at_spot(anchor), atm_iv_at_spot(current)
+    if reference is None or now is None:
+        return {"label": None, "reason": "Too few usable IVs near spot."}
+    change = round(now - reference, 1)                 # the label reads the change as displayed
+    threshold = max(VOL_DRIFT_FLAT_MIN_PTS, VOL_DRIFT_FLAT_REL * reference)
+    label = "flat" if abs(change) < threshold else "rising" if change > 0 else "falling"
+    return {"iv": round(now, 2), "ivRef": round(reference, 2), "refAt": anchor["t"], "change": change,
+            "threshold": round(threshold, 2), "label": label}
+
+
+def _mid(bid: float, ask: float) -> float | None:
+    if bid > 0 and ask >= bid and ask - bid <= EM_MAX_SPREAD * (bid + ask) / 2:
+        return (bid + ask) / 2
+    return None
+
+
+def straddle_at_spot(lite: dict | None) -> tuple[float | None, object]:
+    """(CE mid + PE mid interpolated to spot between the bracketing strikes, [k0, k1]) or (None, reason)."""
+    spot = (lite or {}).get("spot")
+    strikes = sorted((lite or {}).get("rows") or {})
+    below, above = [k for k in strikes if k <= (spot or 0)], [k for k in strikes if k >= (spot or 0)]
+    if not spot or not below or not above:
+        return None, "No strikes on both sides of spot."
+    k0, k1 = below[-1], above[0]
+    prices = []
+    for strike in (k0, k1):
+        values = lite["rows"][strike]
+        if len(values) < 12:
+            return None, "Snapshot has no bid and ask."
+        ce, pe = _mid(values[8], values[9]), _mid(values[10], values[11])
+        if ce is None or pe is None:
+            return None, "A leg near the money has no usable bid and ask (or a spread over 25% of its mid)."
+        prices.append(ce + pe)
+    move = prices[0] if k0 == k1 else prices[0] + (prices[1] - prices[0]) * (spot - k0) / (k1 - k0)
+    return move, [k0, k1]
+
+
+def expected_move(current: dict, anchor: dict | None, expiry: str) -> dict | None:
+    """Expiry day only: the 0DTE ATM straddle at 09:45, as a band around that moment's spot.
+
+    The price of the rest of the day's move (mean absolute move plus the sellers' premium), not a
+    one standard deviation band and not a forecast. None on any other day (no 0DTE).
+    """
+    try:
+        expiry_day = datetime.strptime(expiry, "%d %b %Y").date()
+    except ValueError:
+        return None
+    if datetime.fromtimestamp(current["t"], IST).date() != expiry_day:
+        return None
+    if anchor is None:
+        return {"reason": "Fixed at the first snapshot from 09:45 IST with clean quotes."}
+    move, strikes = straddle_at_spot(anchor)
+    if move is None:
+        return {"reason": strikes}
+    spot = anchor["spot"]
+    now_move, _ = straddle_at_spot(current)
+    return {"at": anchor["t"], "spot": spot, "move": round(move, 1), "low": round(spot - move, 1),
+            "high": round(spot + move, 1), "strikes": strikes,
+            "moveNow": round(now_move, 1) if now_move is not None else None}

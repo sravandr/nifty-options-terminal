@@ -26,7 +26,8 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
 
-from analytics import FUTURE_LOOKBACK_DAYS, _lite, directional_meter, intraday_context, normalize_chain, realized_volatility_20, session_strike_oi
+from analytics import (FUTURE_LOOKBACK_DAYS, _lite, anchor_time, atm_iv_at_spot, directional_meter, intraday_context,
+                       normalize_chain, realized_volatility_20, session_strike_oi, straddle_at_spot)
 from breadth import NIFTY50_CSV_URL, count_breadth, parse_constituents
 from indices import WATCH_INDICES, parse_index_quotes
 import market_profile as mp
@@ -95,6 +96,8 @@ QUOTE_FIELDS = (("avg_trade_price", "vwap"), ("tot_buy_qty", "buyQty"), ("tot_se
                 ("high_price", "high"), ("low_price", "low"), ("prev_close_price", "prevClose"),
                 ("vol_traded_today", "volume"), ("chp", "changePercent"))
 INTRADAY_WINDOW = 30 * 60
+IV_ANCHOR_OK = lambda lite: atm_iv_at_spot(lite) is not None
+EM_ANCHOR_OK = lambda lite: straddle_at_spot(lite)[0] is not None
 SIGNAL_COOLDOWN = 20 * 60          # one signal per setup and side per 20 minutes
 SIGNAL_LOOKBACK_DAYS = 30
 
@@ -1080,13 +1083,20 @@ class Collector:
         start, end = session_bounds(now)
         history = histories.get(expiry)
         if history is None or history["start"] != start:
-            opening, earlier, previous = await asyncio.to_thread(self._load_intraday, expiry, start, end, now)
+            opening, earlier, previous, iv_anchor, em_anchor = await asyncio.to_thread(
+                self._load_intraday, expiry, start, end, now)
             history = {"start": start, "open": opening, "recent": deque([earlier] if earlier else []),
-                       "last": previous}
+                       "last": previous, "ivAnchor": iv_anchor, "emAnchor": em_anchor}
             histories[expiry] = history
         current = _lite(chain)
         if history["open"] is None and start <= now <= end:
             history["open"] = current
+        # Vol drift and the expected move are measured from the first usable snapshot from 09:45.
+        if anchor_time(now) <= now <= end:
+            if history["ivAnchor"] is None and IV_ANCHOR_OK(current):
+                history["ivAnchor"] = current
+            if history["emAnchor"] is None and EM_ANCHOR_OK(current):
+                history["emAnchor"] = current
         recent = history["recent"]
         earlier = None
         for item in recent:
@@ -1100,13 +1110,29 @@ class Collector:
         previous = history.get("last")
         previous = previous if previous and previous["t"] < now else None
         history["last"] = current
-        return intraday_context(chain, history["open"], earlier, previous=previous)
+        return intraday_context(chain, history["open"], earlier, previous=previous,
+                                iv_anchor=history["ivAnchor"], em_anchor=history["emAnchor"])
 
     def _load_intraday(self, expiry: str, start: int, end: int, now: int):
         opening = self.store.session_snapshot(expiry, start, min(end, now))
         earlier = self.store.session_snapshot(expiry, start, now - INTRADAY_WINDOW, latest=True)
         previous = self.store.session_snapshot(expiry, start, now - 1, latest=True)
-        return tuple(_lite(item) if item else None for item in (opening, earlier, previous))
+        lites = tuple(_lite(item) if item else None for item in (opening, earlier, previous))
+        return (*lites, self._find_anchor(expiry, now, end, IV_ANCHOR_OK),
+                self._find_anchor(expiry, now, end, EM_ANCHOR_OK))
+
+    def _find_anchor(self, expiry: str, now: int, end: int, usable, tries: int = 20):
+        """After a restart: the first saved snapshot from 09:45 that `usable` accepts (a few tries)."""
+        cursor = anchor_time(now)
+        for _ in range(tries):
+            item = self.store.session_snapshot(expiry, cursor, min(end, now - 1))
+            if not item:
+                return None
+            lite = _lite(item)
+            if usable(lite):
+                return lite
+            cursor = item["observedAt"] + 1
+        return None
 
     def due_expiries(self, now: float | None = None) -> list[str]:
         now = now or time.time()

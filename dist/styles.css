@@ -85,7 +85,12 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.4}#app{
 .gex-extrema small{font-size:10px;color:var(--muted2)}
 .gex-extrema .high:before,.gex-extrema .low:before{content:"";width:7px;height:7px;border-radius:50%;background:#39bea3;align-self:center}
 .gex-extrema .low:before{background:#e07883}
-.gex-key-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.gex-key-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.gex-context-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+.gex-key-metrics>.vol-drift.rising b{color:var(--amber)}
+.gex-key-metrics>.vol-drift.falling b{color:var(--blue)}
+.gex-key-metrics>.gex-coverage-low{border-color:var(--amber,#d89b2b)}
+.gex-key-metrics>.gex-coverage-low b{color:var(--amber,#d89b2b)}
 .gex-key-metrics>div{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;min-width:0;padding:10px 14px;border:1px solid var(--line);border-radius:8px;background:var(--surface);font-variant-numeric:tabular-nums}
 .gex-key-metrics span{color:var(--muted2);font-size:10px;font-weight:800;letter-spacing:.06em}
 .gex-key-metrics b{font-size:14px;line-height:1.2}
@@ -100,8 +105,8 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.4}#app{
 .gex-metric-pill.flat i{color:var(--muted2)}
 .gex-header-metrics small{color:var(--muted2);font-size:8px;font-weight:800;letter-spacing:.05em}
 .gex-header-metrics b{color:var(--text);font-size:11px;font-weight:800}
-@media(max-width:1050px){.gex-key-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.gex-key-metrics>div:last-child{grid-column:1/-1}}
-@media(max-width:600px){.gex-key-metrics{grid-template-columns:1fr}.gex-key-metrics>div:last-child{grid-column:auto}}
+@media(max-width:1050px){.gex-key-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.gex-key-metrics{grid-template-columns:1fr}}
 @media(max-width:850px){.gex-session-panel .feature-head{flex-direction:column}.gex-session-panel .legend{justify-content:flex-start}}
 
 /* RSS headlines are isolated from the live chart workspace. */

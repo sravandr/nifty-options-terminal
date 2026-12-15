@@ -4,6 +4,7 @@ import { OPEN_MINUTE, barCloseTime, closeMinute, frameSeconds, istMinute } from 
 export { barCloseTime };
 import { chartIndicatorSettings } from './indicator-settings.js';
 import { spotProfileSnapshot } from './oi-profile.js';
+import { expectedMoveLevels } from './gex-context.js';
 
 const viewByChart=new Map();
 // Indicator state survives page re-renders: reopening a menu or switching pages does not
@@ -70,7 +71,8 @@ function nearestIndex(points,time){
 
 function priceDomain(inst,view){
   const s=view.start,e=Math.min(view.end,inst.points.length-1),visible=inst.points.slice(s,e+1);
-  const levels=inst.gexOverlay?gexSnapshot(inst.expiry).levels.filter(l=>l.tone!=='spot'):[];
+  // The expected move band (expiry days only) rides with the GEX overlay, whichever expiry is shown.
+  const levels=inst.gexOverlay?[...gexSnapshot(inst.expiry).levels.filter(l=>l.tone!=='spot'),...expectedMoveLevels(marketStatus()?.chains)]:[];
   let ymin=Math.min(...visible.map(p=>p.low),...levels.map(l=>l.value)),ymax=Math.max(...visible.map(p=>p.high),...levels.map(l=>l.value));
   for(const series of inst.studies.series)for(let i=s;i<=e;i++){const value=series.values[i];if(Number.isFinite(value)){ymin=Math.min(ymin,value);ymax=Math.max(ymax,value)}}
   const pad=(ymax-ymin)*.11||1;
@@ -252,7 +254,7 @@ function draw(inst){
     ctx.fillRect(Math.round(x-bodyW/2),top,bodyW,bh);
   });
   drawIndicators(inst,ctx,plot,s,e,xOf,yOf);
-  levels.forEach(level=>{const y=yOf(level.value);if(y<plot.y||y>plot.y+plot.h)return;const color=level.tone==='call'?c.up:level.tone==='put'?c.down:c.amber;ctx.save();ctx.setLineDash([5,4]);ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(plot.x,y+.5);ctx.lineTo(plot.x+plot.w,y+.5);ctx.stroke();ctx.restore();ctx.fillStyle=color;ctx.font='700 9px Segoe UI, Arial';ctx.fillText(level.label,plot.x+5,y-3)});
+  levels.forEach(level=>{const y=yOf(level.value);if(y<plot.y||y>plot.y+plot.h)return;const color=level.tone==='call'?c.up:level.tone==='put'?c.down:level.tone==='em'?c.blue||'#77b8e7':c.amber;ctx.save();ctx.setLineDash(level.tone==='em'?[2,4]:[5,4]);ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(plot.x,y+.5);ctx.lineTo(plot.x+plot.w,y+.5);ctx.stroke();ctx.restore();ctx.fillStyle=color;ctx.font='700 9px Segoe UI, Arial';ctx.fillText(level.label,plot.x+5,y-3)});
   const last=points.at(-1),lastY=yOf(last.close),countdown=marketStatus()?.market==='open'?barCountdown(last.time,frame):'';
   inst.drawnCountdown=countdown;
   if(lastY>=plot.y&&lastY<=plot.y+plot.h){

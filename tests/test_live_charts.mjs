@@ -290,7 +290,8 @@ test('a dragged price scale survives chart rebuilds and GEX overlay changes', ()
 test('returning to Terminal renders with only one live spot candle', async () => {
   const expiry = EXPIRIES[0], rows = demoMarket.optionChain(expiry);
   const chain = { expiry, atm: ATM, spot: 25000, observedAt: 1000000, rows,
-    gex: demoMarket.gexSnapshot(expiry), analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' } };
+    gex: { ...demoMarket.gexSnapshot(expiry), coverage: { pct: 96.4, ok: false, minPct: 98, bandPct: 5, estimated: 3, leftOut: 0 } },
+    analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' } };
   setLiveState({ mode: 'stale', market: 'closed', activity: { history: true, chain: false }, expiry, expiries: [expiry], chain, chains: { [expiry]: chain },
     futureSymbol: 'NSE:FUT-TEST', quotes: { 'NSE:NIFTY50-INDEX': { ltp: 25000 }, 'NSE:FUT-TEST': { ltp: 25010 } }, trends: {} });
   setLiveHistory('spot', expiry, 'CE', ATM, 'NSE:NIFTY50-INDEX', [{ time: 1000000, open: 25000, high: 25001, low: 24999, close: 25000, volume: 1 }]);
@@ -308,6 +309,8 @@ test('returning to Terminal renders with only one live spot candle', async () =>
   const detailRatio = root.innerHTML.match(/NET-TO-GROSS RATIO<\/span><b[^>]*>([^<]+)<\/b>/)?.[1];
   const detailNet = root.innerHTML.match(/MODELED NET GEX<\/span><b[^>]*>([^<]+)<\/b>/)?.[1];
   assert.ok(detailRatio && detailNet);
+  assert.match(root.innerHTML, /<div class="gex-key-metrics gex-context-metrics"><div><span>VOL DRIFT<\/span>.*<span>NET DEX<\/span>.*<span>EXPECTED MOVE<\/span>/);
+  assert.match(root.innerHTML, /<div class="gex-coverage-low"><span>IV COVERAGE<\/span><b[^>]*>96\.4%<\/b><small>3 legs with OI lack usable IV · under 98%: GEX levels not used by setups<\/small>/);
   location.hash = '#/';
   assert.doesNotThrow(() => events.get('hashchange')());
   assert.match(root.innerHTML, /class="terminal-page\s*"/);

@@ -123,7 +123,13 @@ def chain_from_summary(summary: dict, earlier: dict | None, expiry: str) -> dict
               if summary.get(field)]
     curve = [{"spot": flip - 2000, "net": -1.0}, {"spot": flip, "net": 0.0}, {"spot": flip + 2000, "net": 1.0}] if flip else []
     return {"expiry": expiry, "atm": summary.get("atm"), "rows": rows, "analytics": {"atmIv": summary.get("atmIv")},
-            "gex": {"levels": levels, "flip": flip, "curve": curve}, "intraday": {"rows": window}}
+            "gex": {"levels": levels, "flip": flip, "curve": curve,
+                    # Summaries from v4 on carry coverage and regime; older ones are not judged on them.
+                    **({"coverage": {"ok": summary["gexCoverageOk"], "pct": summary.get("gexCoverage")}}
+                       if summary.get("gexCoverageOk") is not None else {}),
+                    **({"netToGross": summary["netToGross"], "regime": summary.get("regime")}
+                       if summary.get("netToGross") is not None else {})},
+            "intraday": {"rows": window}}
 
 
 def premium_at(bars: list[dict], fired: int) -> float | None:

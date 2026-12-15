@@ -74,7 +74,9 @@ def build_levels(chain: dict | None, spot: float, extra: list[dict]) -> list[dic
             for rank, row in enumerate(ranked, 1):
                 levels.append({"price": float(row["strike"]), "label": f"{side.upper()} OI #{rank} {row['strike']:,.0f}",
                                "kind": kind, "strike": row["strike"], "oiSide": side, "oi": _number(row[side].get("oi"))})
-        tones = {item.get("tone"): item.get("value") for item in (chain.get("gex") or {}).get("levels") or []}
+        # GEX walls and flip from a chain with poor IV coverage are not used as levels.
+        tones = {item.get("tone"): item.get("value") for item in (chain.get("gex") or {}).get("levels") or []} \
+            if _gex_trusted(chain) else {}
         for tone, label, kind in (("call", "Call GEX wall", "resistance"), ("put", "Put GEX wall", "support"),
                                   ("flip", "GEX flip", "pivot")):
             value = _number(tones.get(tone), float("nan"))
@@ -446,11 +448,31 @@ def _net_gamma_at(chain: dict | None, price: float) -> float | None:
     return None
 
 
+def _regime_check(gex: dict) -> dict:
+    ratio = gex["netToGross"]
+    return _check("Net gamma large enough to matter", gex.get("regime") != "mixed",
+                  f"Net/gross {ratio * 100:.1f}%" + (" (under 10%: calls and puts largely offset)"
+                                                     if gex.get("regime") == "mixed" else ""))
+
+
+def _gex_trusted(chain: dict | None) -> bool:
+    """False only when the chain carries a coverage verdict and it failed. Chains without one
+    (backtests over summaries saved before coverage existed) are not judged."""
+    coverage = ((chain or {}).get("gex") or {}).get("coverage")
+    return not coverage or coverage.get("ok") is not False
+
+
 def gamma_breakdown(ctx: Context) -> dict:
     key = "gamma_breakdown"
-    flip = _number(((ctx.chain or {}).get("gex") or {}).get("flip"), float("nan"))
+    gex = (ctx.chain or {}).get("gex") or {}
+    flip = _number(gex.get("flip"), float("nan"))
     if not math.isfinite(flip) or len(ctx.five) < 3:
         return _result(key, "unavailable", summary="Needs a modeled GEX flip and 3 completed 5m bars")
+    if not _gex_trusted(ctx.chain):
+        pct = gex["coverage"].get("pct")
+        return _result(key, "unavailable", summary=(
+            f"GEX coverage {pct:.1f}% is under {gex['coverage'].get('minPct', 98):.0f}%: flip not trusted"
+            if pct is not None else "GEX coverage unknown: flip not trusted"))
     buffer = ctx.buffer()
     latest = ctx.five[-1]
     level = {"price": flip, "label": f"GEX flip {flip:,.0f}"}
@@ -467,6 +489,7 @@ def gamma_breakdown(ctx: Context) -> dict:
     checks = [
         _check("Crossed below the GEX flip", True, f"{_clock(latest['time'] + 300)} close {latest['close']:,.1f} vs flip {flip:,.1f}"),
         _check("Modeled net gamma negative here", None if net is None else net < 0, "Moves tend to extend below the flip" if net is None or net < 0 else "Curve not negative at spot"),
+        *([_regime_check(gex)] if gex.get("netToGross") is not None else []),
         ctx.volume_check(latest["time"], 1.2),
         room_check,
         ctx.window_check(latest["time"] + 300),

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
 import trading
 from trading import (BUY, SELL, CANCELLED, FILLED, PENDING, REJECTED, OrderRejected, TradingDesk, TradingDisabled,
-                     build_positions, contract_specs, daily_pnl, max_order_quantity)
+                     build_positions, trade_charges, check_trigger, contract_specs, daily_pnl, max_order_quantity)
 
 IST = ZoneInfo("Asia/Kolkata")
 CE = "NSE:NIFTY26D2225000CE"
@@ -132,6 +132,36 @@ class LifecycleTests(DeskCase):
         self.tick(ltp=104.2, bid=104.1, ask=104.3)
         self.assertEqual(self.desk.find(stop["id"])["status"], FILLED)
         self.assertEqual(trading._public({"status": PENDING, "filledQty": 65})["statusName"], "partial")
+
+    def test_trigger_entry_follows_the_fyers_rule(self):
+        self.tick(ltp=100.0, bid=99.9, ask=100.1)
+        with self.assertRaisesRegex(OrderRejected, "buy trigger must be above the last price"):
+            self.order(type="SL", limitPrice=100.5, stopPrice=99.5)
+        buy = self.order(type="SL", limitPrice=103.0, stopPrice=102.0)     # buy a breakout above the LTP
+        self.assertEqual(buy["statusName"] if "statusName" in buy else trading._public(buy)["statusName"], "trigger pending")
+        self.clock.mono += 1
+        with self.assertRaisesRegex(OrderRejected, "buy trigger must be above"):
+            self.desk.modify(buy["id"], {"stopPrice": 99.0, "limitPrice": 103.0})
+        self.tick(ltp=102.1, bid=102.0, ask=102.2)
+        self.assertEqual(self.desk.find(buy["id"])["status"], FILLED)
+        self.assertEqual(self.desk.find(buy["id"])["tradedPrice"], 102.2)
+        with self.assertRaisesRegex(OrderRejected, "sell trigger must be below"):
+            self.order(type="SL", side="SELL", limitPrice=102.0, stopPrice=103.0)
+        check_trigger({"type": 4, "side": BUY, "stopPrice": 99.0}, None)         # no last price: not checked
+
+    def test_snapshot_pnl_is_net_of_charges(self):
+        self.tick(ltp=100.0, bid=99.9, ask=100.0)
+        self.order(limitPrice=100.0)
+        self.tick(ltp=110.0, bid=110.0, ask=110.1)
+        self.order(side="SELL", limitPrice=110.0)
+        snap = self.desk.snapshot()
+        gross = 650.0
+        self.assertGreater(snap["charges"], 0)
+        self.assertAlmostEqual(snap["dayPnl"], round(gross - snap["charges"], 2), places=2)
+        self.assertAlmostEqual(sum(snap["chargeParts"].values()), snap["charges"], places=1)
+        self.assertEqual(snap["positions"][0]["chargesToday"], snap["charges"])
+        self.assertAlmostEqual(snap["funds"]["realized"], round(gross - snap["charges"], 2), places=2)
+        self.assertEqual(self.desk.history()["days"][0]["net"], round(gross - snap["charges"], 2))
 
     def test_repeated_client_id_never_sends_twice(self):
         first = self.desk.place({"clientId": "same", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 90})
@@ -337,7 +367,27 @@ class PositionTests(unittest.TestCase):
                   {"symbol": CE, "productType": "INTRADAY", "side": SELL, "qty": 260, "price": 110, "at": now}]
         p = build_positions(trades, now)[(CE, "INTRADAY")]
         self.assertEqual((p["netQty"], p["avgPrice"], p["realized"]), (-65, 110, 195 * 8))
-        self.assertEqual(daily_pnl(trades), [{"date": "2026-12-16", "realized": 1560.0, "trades": 3, "turnover": 48490.0}])
+        self.assertEqual(daily_pnl(trades), [{"date": "2026-12-16", "realized": 1560.0, "trades": 3, "turnover": 48490.0,
+                                              "charges": 80.76, "net": 1479.24}])
+        self.assertEqual((p["charges"], p["chargesToday"]), (80.76, 80.76))
+
+    def test_charges_per_trade(self):
+        # Worked by hand: a ₹13,000 option buy and a ₹28,600 option sell, each its own order.
+        buy, sell = trade_charges([
+            {"orderId": "A", "symbol": CE, "side": BUY, "qty": 130, "price": 100},
+            {"orderId": "B", "symbol": CE, "side": SELL, "qty": 260, "price": 110}])
+        self.assertEqual((buy["brokerage"], buy["stt"], buy["stamp"]), (3.9, 0, 0.39))
+        self.assertAlmostEqual(buy["exchange"], 4.5539, places=4)
+        self.assertAlmostEqual(buy["total"], 10.3814, places=3)
+        self.assertEqual((sell["stt"], sell["stamp"], sell["brokerage"]), (42.9, 0, 8.58))
+        self.assertAlmostEqual(sell["total"], 64.88, places=2)
+        # Brokerage is ₹20 at most per order, shared across its fills by value.
+        fills = trade_charges([{"orderId": "C", "symbol": CE, "side": BUY, "qty": 650, "price": 200},
+                               {"orderId": "C", "symbol": CE, "side": BUY, "qty": 650, "price": 200}])
+        self.assertEqual([f["brokerage"] for f in fills], [10.0, 10.0])
+        future = trade_charges([{"orderId": "D", "symbol": "NSE:NIFTY26DECFUT", "side": SELL, "qty": 65, "price": 26000}])[0]
+        self.assertAlmostEqual(future["stt"], 65 * 26000 * 0.0005)
+        self.assertEqual(future["brokerage"], 20.0)
 
     def test_contract_specs_from_the_fyers_master(self):
         master = {CE: {"underSym": "NIFTY", "minLotSize": 65, "tickSize": 0.05, "qtyFreeze": "1755",

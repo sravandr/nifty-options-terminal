@@ -155,6 +155,40 @@ class TradeLog:
 
 
 # Positions --------------------------------------------------------------------------------------
+# Charges on each executed trade, NSE F&O through FYERS (2026 rates; approximate: the broker's contract
+# note is the record). Brokerage is per executed order: ₹20 or 0.03% of its value, whichever is lower.
+# STT is on the sell side, stamp duty on the buy side; GST is 18% of brokerage, exchange and SEBI fees.
+CHARGE_RATES = {
+    "brokerage": 20.0, "brokerageRate": 0.0003, "sebi": 0.000001, "gst": 0.18,
+    "option": {"stt": 0.0015, "exchange": 0.0003503, "stamp": 0.00003},
+    "future": {"stt": 0.0005, "exchange": 0.0000173, "stamp": 0.00002},
+}
+CHARGE_PARTS = ("brokerage", "stt", "exchange", "sebi", "stamp", "gst")
+
+
+def trade_charges(trades: list[dict], rates: dict = CHARGE_RATES) -> list[dict]:
+    """Charges for each trade, in order: {brokerage, stt, exchange, sebi, stamp, gst, total}. An order's
+    brokerage (on its whole filled value) is shared across its fills by value."""
+    order_of = lambda index, trade: trade.get("orderId") or f"#{index}"
+    order_value: dict[str, float] = {}
+    for index, trade in enumerate(trades):
+        key = order_of(index, trade)
+        order_value[key] = order_value.get(key, 0.0) + trade["qty"] * trade["price"]
+    out = []
+    for index, trade in enumerate(trades):
+        value = trade["qty"] * trade["price"]
+        kind = rates["option"] if str(trade["symbol"]).endswith(("CE", "PE")) else rates["future"]
+        whole = order_value[order_of(index, trade)]
+        brokerage = min(rates["brokerage"], whole * rates["brokerageRate"]) * (value / whole if whole else 0)
+        part = {"brokerage": brokerage, "stt": value * kind["stt"] if trade["side"] == SELL else 0.0,
+                "exchange": value * kind["exchange"], "sebi": value * rates["sebi"],
+                "stamp": value * kind["stamp"] if trade["side"] == BUY else 0.0}
+        part["gst"] = (part["brokerage"] + part["exchange"] + part["sebi"]) * rates["gst"]
+        part["total"] = sum(part.values())
+        out.append({key: round(value, 4) for key, value in part.items()})
+    return out
+
+
 def build_positions(trades: list[dict], now: float) -> dict[tuple[str, str], dict]:
     """Average-cost positions per (symbol, product) from fills in time order.
 
@@ -163,13 +197,18 @@ def build_positions(trades: list[dict], now: float) -> dict[tuple[str, str], dic
     """
     today = ist_day(now)
     book: dict[tuple[str, str], dict] = {}
-    for trade in trades:
+    charges = trade_charges(trades)
+    for trade, charge in zip(trades, charges):
         key = (trade["symbol"], trade["productType"])
         p = book.setdefault(key, {"symbol": trade["symbol"], "productType": trade["productType"], "netQty": 0,
                                   "avgPrice": 0.0, "realized": 0.0, "realizedToday": 0.0, "buyQty": 0,
-                                  "sellQty": 0, "buyValue": 0.0, "sellValue": 0.0})
+                                  "sellQty": 0, "buyValue": 0.0, "sellValue": 0.0, "charges": 0.0,
+                                  "chargesToday": 0.0})
         qty, price, side = trade["qty"], trade["price"], trade["side"]
+        cost = charge["total"]
+        p["charges"] += cost
         if ist_day(trade["at"]) == today:
+            p["chargesToday"] += cost
             if side == BUY:
                 p["buyQty"] += qty; p["buyValue"] += qty * price
             else:
@@ -194,20 +233,24 @@ def build_positions(trades: list[dict], now: float) -> dict[tuple[str, str], dic
     for p in book.values():
         p["realized"] = round(p["realized"], 2)
         p["realizedToday"] = round(p["realizedToday"], 2)
+        p["charges"] = round(p["charges"], 2)
+        p["chargesToday"] = round(p["chargesToday"], 2)
         p["avgPrice"] = round(p["avgPrice"], 4)
     return book
 
 
 def daily_pnl(trades: list[dict]) -> list[dict]:
-    """Realised profit per IST day (average-cost, before charges), oldest first."""
+    """Realised profit per IST day (average-cost), with the day's charges and the net, oldest first."""
     days: dict[int, dict] = {}
     book: dict[tuple[str, str], list] = {}
-    for trade in trades:
+    charges = trade_charges(trades)
+    for trade, charge in zip(trades, charges):
         key = (trade["symbol"], trade["productType"])
         net, avg = book.get(key, (0, 0.0))
         qty, price, side = trade["qty"], trade["price"], trade["side"]
-        day = days.setdefault(ist_day(trade["at"]), {"realized": 0.0, "trades": 0, "turnover": 0.0})
+        day = days.setdefault(ist_day(trade["at"]), {"realized": 0.0, "trades": 0, "turnover": 0.0, "charges": 0.0})
         day["trades"] += 1
+        day["charges"] += charge["total"]
         day["turnover"] += qty * price
         signed = qty * side
         if net == 0 or (net > 0) == (signed > 0):
@@ -225,8 +268,20 @@ def daily_pnl(trades: list[dict]) -> list[dict]:
         date = datetime.fromtimestamp(number * 86400, IST).date().isoformat()
         day = days[number]
         out.append({"date": date, "realized": round(day["realized"], 2), "trades": day["trades"],
-                    "turnover": round(day["turnover"], 2)})
+                    "turnover": round(day["turnover"], 2), "charges": round(day["charges"], 2),
+                    "net": round(day["realized"] - day["charges"], 2)})
     return out
+
+
+def check_trigger(order: dict, ltp: float | None):
+    """FYERS' rule for a stop-limit entry: a buy triggers above the last price, a sell below it."""
+    if order.get("type") != STOP_LIMIT or not ltp:
+        return
+    stop = order.get("stopPrice")
+    if order["side"] == BUY and stop <= ltp:
+        raise OrderRejected(f"A buy trigger must be above the last price (₹{ltp:g}); for a lower price use a limit order")
+    if order["side"] == SELL and stop >= ltp:
+        raise OrderRejected(f"A sell trigger must be below the last price (₹{ltp:g}); for a higher price use a limit order")
 
 
 # Brokers ----------------------------------------------------------------------------------------
@@ -321,6 +376,8 @@ class PaperBroker(Broker):
         order = {key: value for key, value in order.items() if key != "quote"}
         try:
             self.check(order)
+            if not order.get("role"):
+                check_trigger(order, _float((quote or {}).get("ltp")))
         except OrderRejected as exc:
             rejected = {**order, "status": REJECTED, "message": str(exc), "filledQty": 0, "tradedPrice": None,
                         "updatedAt": self.clock()}
@@ -709,6 +766,9 @@ class TradingDesk:
             lots = clean["qty"] / (spec.get("lot") or 1)
             if lots > self.settings["maxLotsPerOrder"]:
                 raise OrderRejected(f"Risk: {lots:g} lots is above the limit of {self.settings['maxLotsPerOrder']} per order")
+        if order and order.get("type") == STOP_LIMIT and not order.get("triggered") and not order.get("role"):
+            stop = clean["stopPrice"] if clean["stopPrice"] is not None else order["stopPrice"]
+            check_trigger({**order, "stopPrice": stop}, _float((self.quotes(order["symbol"]) or {}).get("ltp")))
         result = self.broker.modify(order_id, clean)
         self._changed("modify")
         return result
@@ -732,11 +792,11 @@ class TradingDesk:
         return net != 0 and (net > 0) != (order["side"] > 0) and order["qty"] <= abs(net)
 
     def day_pnl(self, book=None) -> float:
-        """Today's realised plus open (unrealised at the last price) profit, before charges."""
+        """Today's net profit: realised plus open (unrealised at the last price), less today's charges."""
         book = self.positions() if book is None else book
         total = 0.0
         for p in book.values():
-            total += p["realizedToday"]
+            total += p["realizedToday"] - p["chargesToday"]
             if p["netQty"]:
                 ltp = _float((self.quotes(p["symbol"]) or {}).get("ltp"))
                 if ltp:
@@ -795,7 +855,7 @@ class TradingDesk:
 
     def funds(self, book=None) -> dict:
         book = self.positions() if book is None else book
-        realized = sum(p["realized"] for p in book.values())
+        realized = sum(p["realized"] - p["charges"] for p in book.values())
         used = 0.0
         for p in book.values():
             if p["netQty"] and not self._expired(p["symbol"]):
@@ -961,18 +1021,25 @@ class TradingDesk:
         positions = [{**p, "label": (self.specs(p["symbol"]) or {}).get("label") or p["symbol"],
                       "lot": (self.specs(p["symbol"]) or {}).get("lot"), "expired": self._expired(p["symbol"])}
                      for p in book.values() if p["netQty"] or p["realizedToday"] or p["buyQty"] or p["sellQty"]]
-        trades = [t for t in self.broker.trades() if ist_day(t["at"]) == today]
+        all_trades = self.broker.trades()
+        todays = [(t, c) for t, c in zip(all_trades, trade_charges(all_trades)) if ist_day(t["at"]) == today]
+        trades = [{**t, "charges": c["total"]} for t, c in todays]
+        parts = {key: round(sum(c[key] for _, c in todays), 2) for key in CHARGE_PARTS}
         return {"mode": self.mode, "configured": self.configured or None, "settings": self.settings,
                 "kill": self.kill, "lossLocked": self.loss_locked(book), "rateLimit": ORDER_RATE_PER_SECOND,
                 "orders": [_public(o) for o in orders[:300]], "positions": positions,
                 "trades": sorted(trades, key=lambda t: t["at"], reverse=True),
                 "funds": self.funds(book), "dayPnl": self.day_pnl(book),
+                "charges": round(sum(t["charges"] for t in trades), 2), "chargeParts": parts,
+                "chargeRates": CHARGE_RATES,
                 "openOrders": sum(1 for o in orders if o["status"] == PENDING),
                 "openPositions": sum(1 for p in positions if p["netQty"])}
 
     def history(self) -> dict:
         trades = self.broker.trades()
-        return {"mode": self.mode, "days": daily_pnl(trades), "trades": sorted(trades, key=lambda t: t["at"], reverse=True)[:2000]}
+        priced = [{**t, "charges": c["total"]} for t, c in zip(trades, trade_charges(trades))]
+        recent = sorted(priced, key=lambda t: t["at"], reverse=True)[:2000]
+        return {"mode": self.mode, "days": daily_pnl(trades), "trades": recent}
 
 
 def _order_number(order_id: str) -> int:

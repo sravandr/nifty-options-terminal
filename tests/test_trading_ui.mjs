@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setLiveState } from '../dist/data.js';
-import { livePositions, dayPnl, tradeStrip, tradeButtons, newTicket, ticketPreview, ticketRequest, ticketPrice, renderTicket, renderTradesPage } from '../dist/trading.js';
+import { livePositions, dayPnl, tradeStrip, paperToggle, tradeButtons, newTicket, ticketPreview, ticketRequest, ticketPrice, renderTicket, renderTradesPage } from '../dist/trading.js';
 import { renderSetupCard } from '../dist/strategies.js';
 
 const CE = 'NSE:NIFTY26D2225000CE', FUT = 'NSE:NIFTY26DECFUT';
@@ -24,11 +24,15 @@ test('live positions and day P&L use the latest quotes', () => {
 test('the top strip is hidden in Normal mode and summarises Paper mode', () => {
   assert.equal(tradeStrip({ mode: 'none' }, {}), '');
   const strip = tradeStrip(paper({ openOrders: 2 }), { [CE]: { ltp: 120 } });
-  assert.match(strip, /class="trade-strip paper" href="#\/trades"/);
+  assert.match(strip, /class="trade-strip paper" data-trade-strip><a href="#\/trades"/);
+  assert.match(strip, /data-action="trade-kill" data-value="on"/);
   assert.match(strip, /<b class="trade-mode">PAPER<\/b>/);
   assert.match(strip, /P&amp;L <b class="positive" data-strip-pnl>\+₹1,170<\/b>/);
   assert.match(strip, /1 open · 2 orders/);
-  assert.match(tradeStrip(paper({ kill: true }), {}), /KILL/);
+  assert.match(tradeStrip(paper({ kill: true }), {}), /strip-kill-button on" data-action="trade-kill" data-value="off".* KILL/);
+  assert.match(paperToggle({ mode: 'none' }), /data-action="paper-toggle"  aria-label/);
+  assert.match(paperToggle(paper()), /paper-toggle on.*checked/);
+  assert.match(paperToggle({ mode: 'none', configured: 'live' }), /paper-toggle live/);
   assert.match(tradeStrip({ ...paper(), mode: 'live' }, {}), /trade-strip live.*LIVE/);
 });
 
@@ -130,7 +134,7 @@ test('Paper mode adds the entry points; the ticket opens from a B button', async
   const go = async hash => { location.hash = hash; windowListeners.hashchange.forEach(fn => fn()); await settle(); };
   await settle();
   // Terminal: the strip, the Trades nav item and the CE / PE "Trade" buttons.
-  assert.match(root.innerHTML, /class="trade-strip paper"/);
+  assert.match(root.innerHTML, /class="paper-toggle on".*class="trade-strip paper"/s);
   assert.match(root.innerHTML, /href="#\/trades" class="nav-button /);
   assert.equal((root.innerHTML.match(/class="chart-trade" data-action="open-ticket"/g) || []).length, 2);
   // Option Chain: a B / S column on each side.
@@ -151,5 +155,6 @@ test('Paper mode adds the entry points; the ticket opens from a B button', async
   assert.match(root.innerHTML, /data-ticket-quote="ask">110.10/);
   // Switching to Normal (a trading message from the collector) removes everything and closes the ticket.
   socket.onmessage({ data: JSON.stringify({ type: 'trading', trading: { mode: 'none', configured: null } }) });
-  assert.doesNotMatch(root.innerHTML, /trade-strip|order-ticket|open-ticket/);
+  assert.doesNotMatch(root.innerHTML, /trade-strip|order-ticket|open-ticket|href="#\/trades"/);
+  assert.match(root.innerHTML, /data-action="paper-toggle"  aria-label/);
 });

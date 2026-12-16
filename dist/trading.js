@@ -30,12 +30,20 @@ export function livePositions(trading,quotes={}){
 }
 export function dayPnl(trading,quotes={}){return livePositions(trading,quotes).reduce((sum,p)=>sum+p.pnl,0)}
 
-/** Top bar strip: `PAPER · P&L +₹1,240 · 2 open · ⏻`. Hidden in Normal mode. */
+/** Top bar Paper switch, on every page and in every mode. In Live mode (server config) it is a fixed LIVE badge. */
+export function paperToggle(trading){
+  if(trading?.configured==='live'||trading?.mode==='live')return '<span class="paper-toggle live" title="Live mode is set in the server\'s configuration">LIVE</span>';
+  const on=trading?.mode==='paper';
+  return `<label class="paper-toggle ${on?'on':''}" title="${on?'Paper trading is on: switch off to return to Normal mode':'Switch on paper trading: simulated orders, nothing is sent to FYERS'}"><input type="checkbox" data-action="paper-toggle" ${on?'checked':''} aria-label="Paper trading"><span>Paper</span></label>`;
+}
+
+/** Top bar strip: `PAPER · P&L +₹1,240 · 2 open · ⏻` (⏻ is the kill switch). Hidden in Normal mode. */
 export function tradeStrip(trading,quotes={}){
   if(!['paper','live'].includes(trading?.mode))return '';
   const pnl=dayPnl(trading,quotes),open=trading.openPositions||0,orders=trading.openOrders||0;
-  const kill=trading.kill?`<b class="strip-kill" title="Kill switch on">${POWER} KILL</b>`:trading.lossLocked?'<b class="strip-kill" title="Daily loss limit reached">LOSS LIMIT</b>':`<span title="Kill switch off">${POWER}</span>`;
-  return `<a class="trade-strip ${trading.mode}" href="#/trades" data-trade-strip title="Open Trades: today's P&amp;L (before charges), open positions and orders"><b class="trade-mode">${modeLabel(trading.mode)}</b><span>P&amp;L <b class="${tone(pnl)}" data-strip-pnl>${signed(pnl)}</b></span><span>${open} open${orders?` · ${orders} order${orders===1?'':'s'}`:''}</span>${kill}</a>`;
+  const kill=`<button type="button" class="strip-kill-button ${trading.kill?'on':''}" data-action="trade-kill" data-value="${trading.kill?'off':'on'}" title="${trading.kill?'Kill switch is ON: new positions blocked. Click to turn it off':'Kill switch: click to cancel orders that add to positions and block new ones'}" aria-label="Kill switch ${trading.kill?'on':'off'}" aria-pressed="${!!trading.kill}">${POWER}${trading.kill?' KILL':''}</button>`;
+  const limit=trading.lossLocked?'<b class="strip-kill" title="Daily loss limit reached">LOSS LIMIT</b>':'';
+  return `<div class="trade-strip ${trading.mode}" data-trade-strip><a href="#/trades" class="trade-strip-link" title="Open Trades: today's P&amp;L (before charges), open positions and orders"><b class="trade-mode">${modeLabel(trading.mode)}</b><span>P&amp;L <b class="${tone(pnl)}" data-strip-pnl>${signed(pnl)}</b></span><span>${open} open${orders?` · ${orders} order${orders===1?'':'s'}`:''}</span>${limit}</a>${kill}</div>`;
 }
 
 /** Hover B / S buttons for a row (Option Chain, Watchlist). */
@@ -148,7 +156,7 @@ export function renderTradesPage({trading,quotes={},tab='positions',history=null
   const mode=trading?.mode||'none',configured=trading?.configured;
   const toggle=configured==='live'?'<span class="badge red"><i></i>LIVE (server config)</span>':`<div class="segmented trade-mode-toggle" role="group" aria-label="Trading mode"><button type="button" data-action="trade-mode" data-value="none" class="${mode==='none'?'active':''}" aria-pressed="${mode==='none'}">Normal</button><button type="button" data-action="trade-mode" data-value="paper" class="${mode==='paper'?'active paper':''}" aria-pressed="${mode==='paper'}">Paper</button><button type="button" disabled title="Live mode is set only in the server's configuration (Stage 2), never from this page">Live</button></div>`;
   const note=notice?`<p class="ticket-error" role="alert">${esc(notice)}</p>`:'';
-  if(mode==='none')return `<div class="detail-page trades-page">${header}<div class="trades-mode-row">${toggle}</div>${note}<section class="panel trades-intro"><h2>Trading is off (Normal mode)</h2><p>The rest of the terminal looks as before: no order buttons, no strip in the top bar. Switch to <b>Paper</b> to practise with simulated orders filled from the live FYERS ticks. Paper orders follow FYERS' rules: limit orders only, whole lots, ₹0.05 steps, the exchange's maximum quantity per order and price bands, and your risk limits. Nothing is sent to FYERS.</p></section></div>`;
+  if(mode==='none')return `<div class="detail-page trades-page">${header}<div class="trades-mode-row">${toggle}</div>${note}<section class="panel trades-intro"><h2>Trading is off (Normal mode)</h2><p>The terminal looks as before: no order buttons and no trading strip; only the Paper switch in the top bar. Switch to <b>Paper</b> to practise with simulated orders filled from the live FYERS ticks. Paper orders follow FYERS' rules: limit orders only, whole lots, ₹0.05 steps, the exchange's maximum quantity per order and price bands, and your risk limits. Nothing is sent to FYERS.</p></section></div>`;
   const panel=tab==='orders'?ordersTab(trading,edit):tab==='tradebook'?tradesTab(history?.trades||trading?.trades):tab==='pnl'?pnlTab(history,mode):tab==='risk'?riskTab(trading,riskDraft):positionsTab(trading,quotes);
   const funds=trading?.funds||{};
   const summary=`<div class="summary-strip trades-summary"><div><span>MODE</span><b class="trade-mode-text ${mode}">${modeLabel(mode)}</b><small>${trading.kill?'Kill switch on':trading.lossLocked?'Loss limit reached':'Trading allowed'}</small></div><div><span>TODAY'S P&amp;L</span><b class="${tone(dayPnl(trading,quotes))}" data-summary-pnl>${signed(dayPnl(trading,quotes),2)}</b><small>Before charges</small></div><div><span>OPEN</span><b>${trading.openPositions||0} positions</b><small>${trading.openOrders||0} open orders</small></div><div><span>AVAILABLE</span><b>${rupees(funds.available)}</b><small>Used ≈ ${rupees(funds.used)} of ${rupees((funds.capital||0)+(funds.realized||0))}</small></div></div>`;

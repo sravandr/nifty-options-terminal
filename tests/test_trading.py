@@ -286,6 +286,38 @@ class ExitPlanTests(DeskCase):
         self.assertEqual(self.desk.find(exits["target"]["id"])["status"], CANCELLED)
         self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 0)
 
+    def test_a_pending_entry_s_stop_loss_and_target_can_be_changed(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        entry = self.order(limitPrice=95.0)                         # waits below the ask
+        self.clock.mono += 1
+        changed = self.desk.modify(entry["id"], {"exits": {"stopLoss": 90.0, "target": 110.0}})
+        self.assertEqual(changed["exits"], {"stopLoss": 90.0, "target": 110.0})
+        self.assertEqual(changed["limitPrice"], 95.0)               # only the plan changed
+        self.assertEqual(self.desk.snapshot()["orders"][0]["exits"], {"stopLoss": 90.0, "target": 110.0})
+        self.clock.mono += 1
+        with self.assertRaisesRegex(OrderRejected, "Stop-loss must be below"):
+            self.desk.modify(entry["id"], {"exits": {"stopLoss": 96.0}})
+        self.clock.mono += 1
+        with self.assertRaisesRegex(OrderRejected, "Target must be above"):   # a new limit is checked against the plan
+            self.desk.modify(entry["id"], {"limitPrice": 112.0})
+        self.clock.mono += 1
+        self.desk.modify(entry["id"], {"limitPrice": 96.0, "exits": {"stopLoss": 91.0}})   # target removed
+        self.desk.log.close()
+        self.desk = self.make()                                      # the changed plan survives a restart
+        self.assertEqual(self.desk.plans[entry["id"]], {"stopLoss": 91.0, "target": None})
+        self.tick(ltp=95.9, bid=95.8, ask=96.0)                      # fills: only the stop is placed
+        exits = {o["role"]: o for o in self.desk.broker.orders() if o.get("role")}
+        self.assertEqual(set(exits), {"stop"})
+        self.assertEqual(exits["stop"]["stopPrice"], 91.0)
+        self.clock.mono += 1
+        with self.assertRaisesRegex(OrderRejected, "only on an entry order that is still pending"):
+            self.desk.modify(exits["stop"]["id"], {"exits": {"target": 100.0}})
+        self.clock.mono += 1
+        other = self.order(limitPrice=90.0, exits={"stopLoss": 85.0})
+        self.clock.mono += 1
+        self.assertNotIn("exits", self.desk.modify(other["id"], {"exits": None}))   # cleared
+        self.assertNotIn(other["id"], self.desk.plans)
+
     def test_exit_prices_must_be_on_the_right_side(self):
         with self.assertRaisesRegex(OrderRejected, "Stop-loss must be below"):
             self.order(exits={"stopLoss": 110.0})

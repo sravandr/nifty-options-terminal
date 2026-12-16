@@ -31,14 +31,14 @@ export function drawTradeLines(ctx,plot,yOf,lines,hits=[]){
     const y=yOf(line.price),above=y<plot.y,below=y>plot.y+plot.h,inside=!above&&!below;
     if(inside){ctx.save();ctx.setLineDash(line.dash||[]);ctx.strokeStyle=line.color;ctx.lineWidth=line.strong?1.6:1.2;ctx.beginPath();ctx.moveTo(plot.x,Math.round(y)+.5);ctx.lineTo(plot.x+plot.w,Math.round(y)+.5);ctx.stroke();ctx.restore()}
     const text=`${above?'▲ ':below?'▼ ':''}${line.label}`,width=Math.ceil(ctx.measureText(text).width)+10,labelY=Math.max(plot.y,Math.min(plot.y+plot.h-16,y-8));
-    const box=line.close?(line.close.armed?Math.ceil(ctx.measureText('EXIT? ✕').width)+10:16):0,gap=box?2:0;
+    const box=line.close?16:0,gap=box?2:0;
     const labelX=Math.max(plot.x+4,plot.x+plot.w-width-gap-box-4);
     ctx.fillStyle=line.color;ctx.globalAlpha=inside?.92:.75;ctx.fillRect(labelX,labelY,width,16);ctx.globalAlpha=1;
     ctx.fillStyle=line.text||'#0b1214';ctx.fillText(text,labelX+5,labelY+11.5);drawn++;
     if(box){
-      const x=labelX+width+gap,armed=line.close.armed;
-      ctx.fillStyle=armed?'#e07883':'#0b1214';ctx.fillRect(x,labelY,box,16);ctx.strokeStyle=armed?'#e07883':line.color;ctx.lineWidth=1;ctx.strokeRect(x+.5,labelY+.5,box-1,15);
-      ctx.fillStyle=armed?'#0b1214':line.color;ctx.textAlign='center';ctx.fillText(armed?'EXIT? ✕':'✕',x+box/2,labelY+11.5);ctx.textAlign='left';
+      const x=labelX+width+gap;
+      ctx.fillStyle='#0b1214';ctx.fillRect(x,labelY,box,16);ctx.strokeStyle=line.color;ctx.lineWidth=1;ctx.strokeRect(x+.5,labelY+.5,box-1,15);
+      ctx.fillStyle=line.color;ctx.textAlign='center';ctx.fillText('✕',x+box/2,labelY+11.5);ctx.textAlign='left';
       hits.push({x,y:labelY,w:box,h:16,close:line.close});
     }
   }

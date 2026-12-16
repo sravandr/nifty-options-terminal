@@ -158,6 +158,16 @@ test('the Trades page: Normal-mode switch, tabs, positions, orders, risk', () =>
     { id: 'PP261216-00001', symbol: CE, label: spec.label, side: -1, type: 1, qty: 65, filledQty: 0, limitPrice: 100.03, productType: 'INTRADAY', status: 5, statusName: 'rejected', message: 'Price must be in steps of ₹0.05', placedAt: 1797393900 }] }), tab: 'orders' });
   assert.match(orders, /SL-L <small>INTRADAY<\/small>.*₹92.00 <small>trg ₹90.00<\/small>.*trigger pending.*data-action="order-cancel" data-id="PP261216-00002"/s);
   assert.match(orders, /order-status rejected">rejected<\/span><small>Price must be in steps of ₹0.05/);
+  // A pending entry shows its stop-loss and target, and Modify can change them; an exit order (role) cannot have its own.
+  const entry = { id: 'PP-9', symbol: CE, label: spec.label, side: 1, type: 1, qty: 65, filledQty: 0, limitPrice: 95, productType: 'MARGIN', status: 6, statusName: 'pending', placedAt: 1797394000, exits: { stopLoss: 90, target: null } };
+  const planned = renderTradesPage({ trading: paper({ openOrders: 1, orders: [entry] }), tab: 'orders' });
+  assert.match(planned, /<small class="order-plan">SL ₹90.00<\/small>/);
+  const editing = renderTradesPage({ trading: paper({ openOrders: 1, orders: [entry] }), tab: 'orders', edit: { id: 'PP-9', price: '95', qty: '65', stopLoss: '90', target: '' } });
+  assert.match(editing, /data-order-edit="stopLoss" value="90"/);
+  assert.match(editing, /data-order-edit="target" value=""/);
+  const stopEdit = renderTradesPage({ trading: paper({ openOrders: 1, orders: [{ ...entry, role: 'stop', type: 4, stopPrice: 90, exits: undefined }] }), tab: 'orders', edit: { id: 'PP-9', price: '89', qty: '65', trigger: '90' } });
+  assert.doesNotMatch(stopEdit, /data-order-edit="stopLoss"/);
+  assert.match(renderTicketBook(paper({ positions: [], orders: [entry] }), {}, CE), /lmt ₹95.00 · SL ₹90.00/);
   const risk = renderTradesPage({ trading: paper({ kill: true }), tab: 'risk' });
   assert.match(risk, /kill-card on/);
   assert.match(risk, /data-action="trade-kill" data-value="off"/);
@@ -242,14 +252,11 @@ test('chart trade lines: a line with a label inside the range, an edge label wit
   assert.equal(drawn, 3);
   assert.deepEqual(texts, ['LONG 65 @ 100.00 · +₹520 net', '▲ TGT 65 @ 130.00', '▼ SL 65 @ 70.00']);
   assert.equal(strokes.length, 1);                                  // only the visible price gets a line
-  // A closable position line gets a ✕ box after its label, reported as a hit area; armed, it reads EXIT? ✕.
+  // A closable position line gets a ✕ box after its label, reported as a hit area (one click exits).
   const hits = [];texts.length = 0;
   drawTradeLines({ ...ctx, strokeRect() {} }, plot, yOf, [{ price: 100, label: 'LONG', color: '#34bfa4', close: { symbol: CE, productType: 'MARGIN' } }], hits);
   assert.deepEqual(texts, ['LONG', '✕']);
   assert.equal(hits.length, 1);
   assert.deepEqual(hits[0].close, { symbol: CE, productType: 'MARGIN' });
   assert.equal(hits[0].x + hits[0].w, plot.x + plot.w - 4);         // right-aligned beside the axis
-  texts.length = 0;
-  drawTradeLines({ ...ctx, strokeRect() {} }, plot, yOf, [{ price: 100, label: 'LONG', color: '#34bfa4', close: { armed: true } }], []);
-  assert.deepEqual(texts, ['LONG', 'EXIT? ✕']);
 });

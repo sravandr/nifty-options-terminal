@@ -769,9 +769,26 @@ class TradingDesk:
         if order and order.get("type") == STOP_LIMIT and not order.get("triggered") and not order.get("role"):
             stop = clean["stopPrice"] if clean["stopPrice"] is not None else order["stopPrice"]
             check_trigger({**order, "stopPrice": stop}, _float((self.quotes(order["symbol"]) or {}).get("ltp")))
-        result = self.broker.modify(order_id, clean)
+        # The stop-loss and target of an entry still waiting to fill (its exit plan): set, changed or removed
+        # with `exits`, and checked against the order's limit price, new or current.
+        plan_given = "exits" in changes
+        plan = self.plans.get(order_id)
+        if plan_given or plan:
+            if plan_given and (not order or order["status"] != PENDING or order.get("role")):
+                raise OrderRejected("Stop-loss and target can be changed only on an entry order that is still pending")
+            limit = clean["limitPrice"] if clean["limitPrice"] is not None else order["limitPrice"]
+            tick = (self.specs(order["symbol"]) or {}).get("tick", 0.05)
+            plan = self._clean_exits((changes.get("exits") or {}) if plan_given else plan, order["side"], limit, tick)
+        prices = clean["limitPrice"] is not None or clean["stopPrice"] is not None or "qty" in clean
+        result = self.broker.modify(order_id, clean) if prices or not plan_given else order
+        if plan_given:
+            if plan:
+                self.plans[order_id] = plan
+                self._record("plan", order_id, plan)
+            elif self.plans.pop(order_id, None) is not None:
+                self._record("plan-done", order_id, {})
         self._changed("modify")
-        return result
+        return {**result, **({"exits": self.plans[order_id]} if order_id in self.plans else {})}
 
     def cancel(self, order_id: str, reason: str = "Cancelled by user") -> dict:
         if self.mode == "none":
@@ -1027,7 +1044,8 @@ class TradingDesk:
         parts = {key: round(sum(c[key] for _, c in todays), 2) for key in CHARGE_PARTS}
         return {"mode": self.mode, "configured": self.configured or None, "settings": self.settings,
                 "kill": self.kill, "lossLocked": self.loss_locked(book), "rateLimit": ORDER_RATE_PER_SECOND,
-                "orders": [_public(o) for o in orders[:300]], "positions": positions,
+                "orders": [{**_public(o), **({"exits": self.plans[o["id"]]} if o["id"] in self.plans else {})}
+                           for o in orders[:300]], "positions": positions,
                 "trades": sorted(trades, key=lambda t: t["at"], reverse=True),
                 "funds": self.funds(book), "dayPnl": self.day_pnl(book),
                 "charges": round(sum(t["charges"] for t in trades), 2), "chargeParts": parts,

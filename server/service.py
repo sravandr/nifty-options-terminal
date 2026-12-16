@@ -1979,6 +1979,27 @@ async def order_modify(request):
     return trading_reply({"order": order})
 
 
+async def order_chase(request):
+    """Move a pending exit (a stuck stop-loss, say) to the bid or ask so it fills now."""
+    body = await _body(request)
+    try:
+        order = collector.desk.chase(str(body.get("id") or ""))
+    except OrderRejected as exc:
+        return trading_error(exc)
+    return trading_reply({"order": order})
+
+
+async def position_protect(request):
+    """Set, move or remove an open position's stop-loss and target ({symbol, productType, stopLoss?, target?})."""
+    body = await _body(request)
+    changes = {key: body[key] for key in ("stopLoss", "target") if key in body}
+    try:
+        result = collector.desk.protect(str(body.get("symbol") or ""), str(body.get("productType") or ""), changes)
+    except OrderRejected as exc:
+        return trading_error(exc)
+    return trading_reply({"protection": result})
+
+
 async def order_cancel(request):
     body = await _body(request)
     ids = [str(body["id"])] if body.get("id") else \
@@ -2195,6 +2216,8 @@ def make_app():
     app.router.add_post("/api/orders", order_place)
     app.router.add_post("/api/orders/modify", order_modify)
     app.router.add_post("/api/orders/cancel", order_cancel)
+    app.router.add_post("/api/orders/chase", order_chase)
+    app.router.add_post("/api/positions/protect", position_protect)
     app.router.add_post("/api/positions/exit", position_exit)
     app.router.add_get("/api/stream", stream)
     app.router.add_get("/", index)

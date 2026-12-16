@@ -650,29 +650,44 @@ function watchIndexRows(){
 }
 // Trading (Paper / Live) ------------------------------------------------------------------------
 // Everything here is drawn only while trading is on; in Normal mode the page looks exactly as before.
-const tradeUi={tab:'positions',history:null,historyAt:0,historyLoading:false,notice:'',edit:null,riskDraft:null};
+const tradeUi={tab:'positions',history:null,historyAt:0,historyLoading:false,notice:'',edit:null,riskDraft:null,protect:null};
 /** A contract's live quote merged over its chain snapshot (bid, ask, LTP). */
 function quoteFor(symbol){
   const feed=marketStatus(),live=feed?.quotes?.[symbol],leg=contractOf(symbol)?.leg;
   const pick=(key)=>{const value=Number(live?.[key]);return value>0?value:Number(leg?.[key])>0?Number(leg[key]):null};
   return {ltp:pick('ltp'),bid:pick('bid'),ask:pick('ask')};
 }
-/** Lines for a chart: the open position (average price, live net P&L) and its working orders.
- * Runs on every draw of every chart, so it returns at once when trading is off or nothing is open. */
+/** Lines for a chart: the open position (average price, live net P&L), its working orders (SL and TGT can be
+ * dragged), a pending entry's planned SL / TGT (also draggable), and today's fills as ▲ / ▼ marks.
+ * Runs on every draw of every chart, so it returns at once when trading is off or there is nothing to show. */
 function chartTradeLines(inst){
-  const feed=marketStatus(),trading=tradingOf(feed);if(!tradingOn(feed)||(!trading.openPositions&&!trading.openOrders))return [];
+  const feed=marketStatus(),trading=tradingOf(feed);if(!tradingOn(feed)||(!trading.openPositions&&!trading.openOrders&&!trading.trades?.length))return [];
   const d=inst.canvas?.dataset||{},symbol=inst.kind==='future'?feed.futureSymbol:inst.kind==='option'?optionQuote(d.side,Number(d.strike),inst.expiry)?.symbol:null;
   if(!symbol)return [];
   const lines=[],money=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}`;
   for(const p of livePositions(trading,feed.quotes||{}))if(p.symbol===symbol&&p.netQty)
     lines.push({price:p.avgPrice,strong:true,color:p.unrealized>=0?'#34bfa4':'#e07883',label:`${p.netQty>0?'LONG':'SHORT'} ${Math.abs(p.netQty)} @ ${fmt(p.avgPrice)} · ${money(p.unrealized)}`,
       close:{symbol:p.symbol,productType:p.productType,label:p.label,long:p.netQty>0}});
+  const tick=(trading.positions||[]).find(p=>p.symbol===symbol)?.tick||.05;
   for(const o of trading.orders||[])if(o.symbol===symbol&&o.status===6){
     const qty=o.qty-(o.filledQty||0),buy=o.side===1,price=o.type===4&&!o.triggered?o.stopPrice:o.limitPrice;
     const name=o.role==='stop'?'SL':o.role==='target'?'TGT':`${buy?'BUY':'SELL'}${o.type===4&&!o.triggered?' TRG':''}`;
-    lines.push({price,dash:[6,4],color:o.role==='stop'?'#e07883':o.role==='target'?'#34bfa4':'#e3b341',label:`${name} ${qty} @ ${fmt(price)}`});
+    const movable=(o.role==='stop'&&!o.triggered)||o.role==='target';
+    lines.push({price,dash:[6,4],color:o.role==='stop'?'#e07883':o.role==='target'?'#34bfa4':'#e3b341',label:`${name} ${qty} @ ${fmt(price)}`,
+      ...(movable?{drag:{id:o.id,role:o.role,name,symbol:o.symbol,productType:o.productType,tick}}:{})});
+    for(const [key,role,label,color] of [['stopLoss','plan-stop','SL plan','#e07883'],['target','plan-target','TGT plan','#34bfa4']])
+      if(!o.role&&o.exits?.[key]>0)lines.push({price:o.exits[key],dash:[2,4],color,label:`${label} @ ${fmt(o.exits[key])}`,drag:{id:o.id,role,name:label,exits:o.exits,tick}});
   }
+  for(const t of trading.trades||[])if(t.symbol===symbol)lines.push({mark:true,time:t.at,price:t.price,side:t.side});
   return lines;
+}
+// Dragging an SL / TGT line moves that stop-loss or target (a planned one on a pending entry, too).
+function chartLineDrag(drag,price){
+  const plan=drag.role.startsWith('plan-'),field=drag.role.endsWith('stop')?'stopLoss':'target';
+  const request=plan?tradingRequest('/api/orders/modify',{id:drag.id,exits:{stopLoss:drag.exits?.stopLoss??null,target:drag.exits?.target??null,[field]:price}})
+    :tradingRequest('/api/positions/protect',{symbol:drag.symbol,productType:drag.productType,[field]:price});
+  request.then(()=>showToast(`${drag.name} moved`,`${field==='stopLoss'?'Stop-loss':'Target'} now ₹${fmt(price)}.`,{kind:'order',className:'order-toast',duration:4000,href:'#/trades'}))
+    .catch(error=>{showToast(`${drag.name} not moved`,error.message,{kind:'order',className:'order-toast',duration:9000,href:'#/trades'});redrawCandleCharts()});
 }
 // ✕ on a chart's position line: exits at the bid / ask with a limit order, like the Exit buttons.
 function chartLineClose(close){
@@ -680,7 +695,7 @@ function chartLineClose(close){
     .then(()=>showToast('Exit sent',`Exit order for ${close.label||close.symbol} placed at the ${close.long?'bid':'ask'}.`,{kind:'order',className:'order-toast',duration:6000,href:'#/trades'}))
     .catch(error=>showToast('Exit failed',error.message,{kind:'order',className:'order-toast',duration:9000,href:'#/trades'}));
 }
-setChartTradeLines(chartTradeLines,chartLineClose);
+setChartTradeLines(chartTradeLines,chartLineClose,chartLineDrag);
 function contractOf(symbol){
   for(const [expiry,chain] of Object.entries(marketStatus()?.chains||{}))for(const row of chain.rows||[])
     for(const side of ['ce','pe'])if(row[side]?.symbol===symbol)return {expiry,side:side.toUpperCase(),strike:row.strike,leg:row[side]};
@@ -693,13 +708,13 @@ function chartTradeButton(side,strike){
 function ticketDrawer(){return renderTicket(state.ticket,{trading:tradingOf(marketStatus()),quote:quoteFor(state.ticket.symbol),spot:SPOT,quotes:marketStatus()?.quotes||{}})}
 function tradesPage(){
   const trading=tradingOf(marketStatus());
-  return renderTradesPage({trading,quotes:marketStatus()?.quotes||{},tab:tradeUi.tab,history:tradeUi.history,notice:tradeUi.notice,edit:tradeUi.edit,riskDraft:tradeUi.riskDraft,
+  return renderTradesPage({trading,quotes:marketStatus()?.quotes||{},tab:tradeUi.tab,history:tradeUi.history,notice:tradeUi.notice,edit:tradeUi.edit,riskDraft:tradeUi.riskDraft,protect:tradeUi.protect,
     header:pageHeader('ORDERS · POSITIONS · RISK','Trades',trading.mode==='none'?'Trading is off. Switch to Paper mode to practise with simulated orders.':`${trading.mode==='live'?'Live':'Paper'} orders, positions, tradebook, P&L and risk limits.`)});
 }
 // A redraw must not take the cursor out of a field being typed in (ticket, risk form, order edit).
 function captureFocus(){
   const active=document.activeElement,data=active?.dataset;if(!data)return null;
-  const key=['ticketField','riskField','orderEdit'].find(name=>name in data);if(!key)return null;
+  const key=['ticketField','riskField','orderEdit','protectEdit'].find(name=>name in data);if(!key)return null;
   let start=null,end=null;try{start=active.selectionStart;end=active.selectionEnd}catch{}
   return {selector:`[data-${key.replace(/[A-Z]/g,c=>'-'+c.toLowerCase())}="${data[key]}"]`,start,end};
 }
@@ -807,8 +822,9 @@ function setupTradingEvents(){
       document.querySelector('.ticket-confirm')?.remove();return}
     const risk=e.target.dataset?.riskField;if(risk){tradeUi.riskDraft={...(tradeUi.riskDraft||{}),[risk]:e.target.type==='checkbox'?e.target.checked:e.target.value};return}
     const edit=e.target.dataset?.orderEdit;if(edit&&tradeUi.edit)tradeUi.edit[edit]=e.target.value;
+    const guard=e.target.dataset?.protectEdit;if(guard&&tradeUi.protect)tradeUi.protect[guard]=e.target.value;
   });
-  root.addEventListener('change',e=>{const risk=e.target.dataset?.riskField;if(risk&&e.target.type==='checkbox')tradeUi.riskDraft={...(tradeUi.riskDraft||{}),[risk]:e.target.checked}});
+  root.addEventListener('change',e=>{const risk=e.target.dataset?.riskField;if(risk)tradeUi.riskDraft={...(tradeUi.riskDraft||{}),[risk]:e.target.type==='checkbox'?e.target.checked:e.target.value}});
   root.addEventListener('click',async e=>{
     const target=e.target.closest('[data-action]');if(!target)return;
     const action=target.dataset.action,ticket=state.ticket,redrawPage=()=>{const page=document.querySelector('.trades-page');if(page)page.outerHTML=tradesPage();else render()};
@@ -839,6 +855,14 @@ function setupTradingEvents(){
     if(action==='order-cancel-all'){await act(()=>tradingRequest('/api/orders/cancel',{all:true}));return}
     if(action==='order-edit'){const order=tradingOf(marketStatus()).orders?.find(o=>o.id===target.dataset.id);if(order){tradeUi.edit={id:order.id,price:String(order.limitPrice),qty:String(order.qty),trigger:order.stopPrice!=null?String(order.stopPrice):'',entry:!order.role,stopLoss:order.exits?.stopLoss>0?String(order.exits.stopLoss):'',target:order.exits?.target>0?String(order.exits.target):''};redrawPage()}return}
     if(action==='order-edit-cancel'){tradeUi.edit=null;redrawPage();return}
+    if(action==='stuck-exit'){target.disabled=true;try{await tradingRequest('/api/orders/chase',{id:target.dataset.id})}catch(error){showToast('Exit failed',error.message,{kind:'order',className:'order-toast',duration:9000,href:'#/trades'})}finally{target.disabled=false}return}
+    const positionOf=key=>(tradingOf(marketStatus()).positions||[]).find(p=>`${p.symbol}|${p.productType}`===key);
+    if(action==='protect-edit'){const p=positionOf(target.dataset.key);if(p){tradeUi.protect={key:target.dataset.key,stopLoss:p.stopLoss>0?String(p.stopLoss):'',target:p.target>0?String(p.target):''};redrawPage()}return}
+    if(action==='protect-cancel'){tradeUi.protect=null;redrawPage();return}
+    if(action==='protect-save'&&tradeUi.protect){const guard=tradeUi.protect,[symbol,productType]=guard.key.split('|');try{
+      const value=key=>{const text=String(guard[key]||'').trim();if(text&&!(Number(text)>0))throw new Error(`${key==='stopLoss'?'Stop-loss':'Target'} must be a price (or empty for none)`);return text?Number(text):null};
+      await tradingRequest('/api/positions/protect',{symbol,productType,stopLoss:value('stopLoss'),target:value('target')});tradeUi.protect=null}catch(error){guard.error=error.message}redrawPage();return}
+    if(action==='protect-breakeven'){const [symbol,productType]=target.dataset.key.split('|');await act(()=>tradingRequest('/api/positions/protect',{symbol,productType,stopLoss:Number(target.dataset.price)}));return}
     if(action==='order-save'&&tradeUi.edit){const edit=tradeUi.edit;try{
       if(edit.entry)for(const [key,name] of [['stopLoss','Stop-loss'],['target','Target']]){const value=String(edit[key]||'').trim();if(value&&!(Number(value)>0))throw new Error(`${name} must be a price (or empty for none)`)}
       await tradingRequest('/api/orders/modify',{id:edit.id,limitPrice:Number(edit.price),qty:Number(edit.qty),...(edit.trigger?{stopPrice:Number(edit.trigger)}:{}),

@@ -1,6 +1,6 @@
 # Trading plan: order placement, paper trading and live trading
 
-Status: **Stage 1 built and tested (16 Dec 2026); Stage 2 not started.** Paper mode, the broker interface (`none`, `paper`), risk limits, kill switch, order-rate cap, unique order IDs, the append-only order log, the trading API, the order ticket (trigger entries by default, Margin by default, limit entries, with open positions and orders under it), the Trades page, the top bar strip, charges and net P&L, and position and order lines on the charts (with a one-click ✕ to exit a position; a pending entry's stop-loss and target can be modified) are in place (`server/trading.py`, `dist/trading.js`; README section "Trading: Normal and Paper mode"). Not yet checked against a live market session: paper fills from real ticks, intraday square-off at 15:20 and the contract details from the daily master. Left: Stage 2 (the `fyers` broker, the fake FYERS order API, the Live start lock and start-up reconciliation, cloud setup files), and the journal link for live P&L history.
+Status: **Stage 1 built and tested (16 Dec 2026); Stage 2 not started.** Paper mode, the broker interface (`none`, `paper`), risk limits, kill switch, order-rate cap, unique order IDs, the append-only order log, the trading API, the order ticket (trigger entries by default, Margin by default, limit entries, with open positions and orders under it), the Trades page, the top bar strip, charges and net P&L, and position and order lines on the charts (with a one-click ✕ to exit a position; a pending entry's stop-loss and target can be modified), realistic paper fills (bid/ask size, trade-through), the stuck stop-loss alert with Exit now, stop-loss and target on open positions (Add / Edit, BE, draggable chart lines), fill markers on the charts, and round-trip performance stats with a go-live check are in place (`server/trading.py`, `dist/trading.js`; README section "Trading: Normal and Paper mode"). Not yet checked against a live market session: paper fills from real ticks, intraday square-off at 15:20 and the contract details from the daily master; see "Live-session checklist (before Stage 2)" below. Left: Stage 2 (the `fyers` broker, the fake FYERS order API, the Live start lock and start-up reconciliation, cloud setup files), and the journal link for live P&L history.
 
 ## Goal
 
@@ -118,6 +118,20 @@ Whichever option is used:
 - Set a billing budget alert.
 
 The code is the same whatever the host. Moving hosts means changing the whitelisted IP and the server.
+
+## Live-session checklist (before Stage 2)
+
+One full market day in Paper mode, Realistic fills, watching for each item and noting anything that differs. Stage 2 builds on all of them.
+
+1. **Start-up (before 09:15).** The collector reads the symbol master: `.local/contract-specs.json` is rewritten today; the ticket shows the right lot (65), tick (₹0.05) and maximum quantity for an ATM CE and the futures.
+2. **Entries.** A limit buy below the ask rests as *pending* and fills when the ask comes down to it; a large order on a far strike fills in parts (*partial*). A trigger buy above the LTP shows *trigger pending*, then fills once the price trades through.
+3. **Exits.** An entry with a stop-loss and target gets both exits when it fills; moving them (Edit, BE, dragging the chart lines) changes the working orders; when one fills the other is cancelled.
+4. **Stop-loss gap.** If a stop-loss triggers in a fast move and does not fill within 3 seconds, the red banner appears; Exit now fills it at the bid.
+5. **Charges.** A round trip's charges in the Tradebook match the FYERS charge calculator for the same prices.
+6. **15:20.** INTRADAY positions are closed at the last price and INTRADAY orders cancelled; MARGIN positions stay open.
+7. **After the close.** Unfilled day orders expire; the PnL history day row and the stats count the day; a restart of the collector rebuilds the same orders, positions and P&L from the log.
+
+Note anything that differs in this file before starting Stage 2.
 
 ## Go-live checklist (Stage 2 to real money)
 

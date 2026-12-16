@@ -11,30 +11,40 @@ const viewByChart=new Map();
 // recompute every lookback when the candles have not changed.
 const studyCache=new Map();
 const priceScaleByChart=new Map();
-const state={hoverTime:null,hoverPrice:null,active:null,pan:null};
+const state={hoverTime:null,hoverPrice:null,active:null,pan:null,dragLine:null};
 let instances=[];
 let gridEnabled=true;
 try{gridEnabled=localStorage.getItem('terminal-chart-grid-v1')!=='false'}catch{}
 export function chartGridEnabled(){return gridEnabled}
 // Trading lines (open position, working orders) come from the page: chart -> [{price,label,color,dash,strong}].
 // A line with `close` gets a small ✕ box after its label; clicking it calls the page's close handler with `line.close`.
-let tradeLines=null,tradeLineClose=null;
-export function setChartTradeLines(provider,onClose=null){tradeLines=typeof provider==='function'?provider:null;tradeLineClose=typeof onClose==='function'?onClose:null}
+// A line with `drag` ({id,name,tick,...}) can be dragged up or down; on release the page's drag handler gets
+// (line.drag, new price). An entry with `mark` ({mark:true,time,price,side}) is a fill, drawn as ▲ / ▼ on its bar.
+let tradeLines=null,tradeLineClose=null,tradeLineDrag=null;
+export function setChartTradeLines(provider,onClose=null,onDrag=null){tradeLines=typeof provider==='function'?provider:null;tradeLineClose=typeof onClose==='function'?onClose:null;tradeLineDrag=typeof onDrag==='function'?onDrag:null}
 /** Horizontal trade lines with a label at the right of the plot, beside the price axis; one off the visible
- * range is pinned to the top or bottom edge with an arrow instead of a line. Returns the number drawn;
+ * range is pinned to the top or bottom edge with an arrow instead of a line. Labels that would overlap (two lines
+ * at close prices, or both pinned to the same edge) are stacked one above the other. Returns the number drawn;
  * the ✕ boxes drawn (for closable lines) are left in `hits` as {x,y,w,h,close}. */
 export function drawTradeLines(ctx,plot,yOf,lines,hits=[]){
-  let drawn=0;
+  let drawn=0;const taken=[];
   ctx.save();ctx.font='600 10px Segoe UI, Arial';
   for(const line of lines){
-    if(!Number.isFinite(line.price))continue;
+    if(line.mark||!Number.isFinite(line.price))continue;
     const y=yOf(line.price),above=y<plot.y,below=y>plot.y+plot.h,inside=!above&&!below;
     if(inside){ctx.save();ctx.setLineDash(line.dash||[]);ctx.strokeStyle=line.color;ctx.lineWidth=line.strong?1.6:1.2;ctx.beginPath();ctx.moveTo(plot.x,Math.round(y)+.5);ctx.lineTo(plot.x+plot.w,Math.round(y)+.5);ctx.stroke();ctx.restore()}
-    const text=`${above?'▲ ':below?'▼ ':''}${line.label}`,width=Math.ceil(ctx.measureText(text).width)+10,labelY=Math.max(plot.y,Math.min(plot.y+plot.h-16,y-8));
+    const text=`${above?'▲ ':below?'▼ ':''}${line.label}`,width=Math.ceil(ctx.measureText(text).width)+10,wanted=Math.max(plot.y,Math.min(plot.y+plot.h-16,y-8));
+    let labelY=wanted;
+    for(let step=1;taken.some(t=>Math.abs(t-labelY)<17)&&step<40;step++){
+      const offset=Math.ceil(step/2)*18*(step%2?-1:1),next=wanted+offset;
+      if(next>=plot.y&&next<=plot.y+plot.h-16)labelY=next;
+    }
+    taken.push(labelY);
     const box=line.close?16:0,gap=box?2:0;
     const labelX=Math.max(plot.x+4,plot.x+plot.w-width-gap-box-4);
     ctx.fillStyle=line.color;ctx.globalAlpha=inside?.92:.75;ctx.fillRect(labelX,labelY,width,16);ctx.globalAlpha=1;
     ctx.fillStyle=line.text||'#0b1214';ctx.fillText(text,labelX+5,labelY+11.5);drawn++;
+    if(line.drag&&inside){hits.push({x:plot.x,y:Math.round(y)-4,w:plot.w,h:8,drag:line.drag,price:line.price});hits.push({x:labelX,y:labelY,w:width,h:16,drag:line.drag,price:line.price})}
     if(box){
       const x=labelX+width+gap;
       ctx.fillStyle='#0b1214';ctx.fillRect(x,labelY,box,16);ctx.strokeStyle=line.color;ctx.lineWidth=1;ctx.strokeRect(x+.5,labelY+.5,box-1,15);
@@ -43,6 +53,30 @@ export function drawTradeLines(ctx,plot,yOf,lines,hits=[]){
     }
   }
   ctx.restore();return drawn;
+}
+/** The bar a time falls in: the last bar that starts at or before it (-1 when before the first). */
+export function barIndexAt(points,time){
+  let low=0,high=points.length-1,found=-1;
+  while(low<=high){const mid=(low+high)>>1;if(points[mid].time<=time){found=mid;low=mid+1}else high=mid-1}
+  return found;
+}
+/** Fills on the chart: ▲ (buy) with its tip at the fill price, ▼ (sell) likewise, beside the bar it happened in. */
+export function drawTradeMarks(ctx,plot,yOf,xOf,points,s,e,marks,step){
+  let drawn=0;
+  ctx.save();
+  for(const mark of marks){
+    const index=barIndexAt(points,mark.time);if(index<s||index>e||!Number.isFinite(mark.price))continue;
+    const y=yOf(mark.price);if(y<plot.y||y>plot.y+plot.h)continue;
+    const x=xOf(index)-Math.max(4,Math.min(10,step*.6))/2-5,buy=mark.side===1,size=5;
+    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-size,buy?y+size*1.6:y-size*1.6);ctx.lineTo(x+size,buy?y+size*1.6:y-size*1.6);ctx.closePath();
+    ctx.fillStyle=buy?'#34bfa4':'#e07883';ctx.strokeStyle='#0b1214';ctx.lineWidth=1;ctx.fill();ctx.stroke();drawn++;
+  }
+  ctx.restore();return drawn;
+}
+/** While a trade line is being dragged its price (and label) follow the pointer. */
+function withDraggedLine(inst,lines){
+  const drag=state.dragLine;if(drag?.inst!==inst)return lines;
+  return lines.map(line=>line.drag?.id===drag.drag.id&&line.drag?.role===drag.drag.role?{...line,price:drag.price,label:`${line.drag.name||''} → ${fmt(drag.price,2)}`}:line);
 }
 // Volume bars and the crosshair V readout (Futures and options only); off unless enabled.
 let volumeEnabled=false;
@@ -119,7 +153,7 @@ function priceDomain(inst,view){
   // The expected move band (expiry days only) rides with the GEX overlay, whichever expiry is shown.
   const levels=inst.gexOverlay?[...gexSnapshot(inst.expiry).levels.filter(l=>l.tone!=='spot'),...expectedMoveLevels(marketStatus()?.chains)]:[];
   // Trade lines within 25% of the last price widen the range so the position and its orders stay in view.
-  const trade=tradeLines?tradeLines(inst)||[]:[],last=inst.points.at(-1)?.close,near=trade.filter(l=>Number.isFinite(l.price)&&last>0&&Math.abs(l.price-last)<=last*.25).map(l=>l.price);
+  const trade=tradeLines?tradeLines(inst)||[]:[],last=inst.points.at(-1)?.close,near=trade.filter(l=>!l.mark&&Number.isFinite(l.price)&&last>0&&Math.abs(l.price-last)<=last*.25).map(l=>l.price);
   let ymin=Math.min(...visible.map(p=>p.low),...levels.map(l=>l.value),...near),ymax=Math.max(...visible.map(p=>p.high),...levels.map(l=>l.value),...near);
   for(const series of inst.studies.series)for(let i=s;i<=e;i++){const value=series.values[i];if(Number.isFinite(value)){ymin=Math.min(ymin,value);ymax=Math.max(ymax,value)}}
   const pad=(ymax-ymin)*.11||1;
@@ -302,7 +336,8 @@ function draw(inst){
   });
   drawIndicators(inst,ctx,plot,s,e,xOf,yOf);
   levels.forEach(level=>{const y=yOf(level.value);if(y<plot.y||y>plot.y+plot.h)return;const color=level.tone==='call'?c.up:level.tone==='put'?c.down:level.tone==='em'?c.blue||'#77b8e7':c.amber;ctx.save();ctx.setLineDash(level.tone==='em'?[2,4]:[5,4]);ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(plot.x,y+.5);ctx.lineTo(plot.x+plot.w,y+.5);ctx.stroke();ctx.restore();ctx.fillStyle=color;ctx.font='700 9px Segoe UI, Arial';ctx.fillText(level.label,plot.x+5,y-3)});
-  inst.tradeHits=[];if(trade.length)drawTradeLines(ctx,plot,yOf,trade,inst.tradeHits);
+  const marks=trade.filter(l=>l.mark);if(marks.length)drawTradeMarks(ctx,plot,yOf,xOf,points,s,e,marks,step);
+  inst.tradeHits=[];if(trade.length)drawTradeLines(ctx,plot,yOf,withDraggedLine(inst,trade),inst.tradeHits);
   const last=points.at(-1),lastY=yOf(last.close),countdown=marketStatus()?.market==='open'?barCountdown(last.time,frame):'';
   inst.drawnCountdown=countdown;
   if(lastY>=plot.y&&lastY<=plot.y+plot.h){
@@ -348,7 +383,8 @@ function scheduleDraw(targets=instances){
   frameRequested=true;
   requestAnimationFrame(()=>{frameRequested=false;const due=[...pendingDraw];pendingDraw.clear();due.forEach(inst=>instances.includes(inst)&&draw(inst))});
 }
-const tradeHitAt=(inst,x,y)=>tradeLineClose?(inst.tradeHits||[]).find(h=>x>=h.x-2&&x<=h.x+h.w+2&&y>=h.y-2&&y<=h.y+h.h+2):null;
+const tradeHitAt=(inst,x,y)=>tradeLineClose?(inst.tradeHits||[]).find(h=>h.close&&x>=h.x-2&&x<=h.x+h.w+2&&y>=h.y-2&&y<=h.y+h.h+2):null;
+const dragHitAt=(inst,x,y)=>tradeLineDrag?(inst.tradeHits||[]).find(h=>h.drag&&x>=h.x&&x<=h.x+h.w&&y>=h.y&&y<=h.y+h.h):null;
 export function synchronizedChartView(source,sourceView,sourceFrame,target,targetView,targetFrame){
   if(!source.length||!target.length)return null;
   const first=source[clamp(sourceView.start,0,source.length-1)].time;
@@ -434,7 +470,11 @@ export function setupCandleCharts(){
         else if(state.pan.mode==='price')priceScaleByChart.set(viewKey,{center:state.pan.center,range:state.pan.range/clamp(Math.exp((state.pan.y-e.clientY)*.008),.25,8)});
         else if(state.pan.mode==='time'){const span0=state.pan.end-state.pan.start,max=Math.max(0,points.length-1),limit=max+rightPadding(view),span=clamp(Math.round(span0*Math.exp((e.clientX-state.pan.x)*.006)),Math.min(6,max),limit);view.start=clamp(Math.round(state.pan.center-span/2),0,Math.min(max,limit-span));view.end=view.start+span;syncVisibleTime(inst,view)}
       }
+      if(state.dragLine?.inst===inst){
+        const domain=priceDomain(inst,view),tick=state.dragLine.drag.tick||.05,raw=domain.hi-(clamp(y,10,10+plotH)-10)/plotH*(domain.hi-domain.lo);
+        state.dragLine.price=Math.max(tick,Math.round(raw/tick)*tick);canvas.style.cursor='ns-resize';scheduleDraw([inst]);return}
       if(!state.pan&&tradeHitAt(inst,x,y)){canvas.style.cursor='pointer';return}
+      if(!state.pan&&dragHitAt(inst,x,y)){canvas.style.cursor='ns-resize';return}
       if(x>=rect.width-66){canvas.style.cursor='ns-resize';state.hoverTime=null;state.hoverPrice=null;state.active=null;scheduleDraw();return}
       if(y>=10+plotH){canvas.style.cursor='ew-resize';state.hoverTime=null;state.hoverPrice=null;state.active=null;scheduleDraw();return}
       canvas.style.cursor=state.pan?'grabbing':'crosshair';
@@ -446,8 +486,13 @@ export function setupCandleCharts(){
     const onLeave=()=>{if(state.pan?.inst!==inst){state.hoverTime=null;state.hoverPrice=null;state.active=null;scheduleDraw()}};
     const onDown=e=>{const rect=canvas.getBoundingClientRect(),view=viewFor(inst),x=e.clientX-rect.left,y=e.clientY-rect.top,hit=tradeHitAt(inst,x,y);
       if(hit){e.preventDefault?.();e.stopPropagation?.();tradeLineClose?.(hit.close);return}
+      const grab=dragHitAt(inst,x,y);
+      if(grab){e.preventDefault?.();state.dragLine={inst,drag:grab.drag,price:grab.price,origin:grab.price};canvas.setPointerCapture?.(e.pointerId);canvas.style.cursor='ns-resize';return}
       const plotH=rect.height-36,domain=priceDomain(inst,view),manual=priceScaleByChart.get(viewKey);let mode='pan';if(x>=rect.width-66)mode='price';else if(y>=10+plotH)mode='time';state.pan=mode==='price'?{inst,mode,x:e.clientX,y:e.clientY,center:(domain.lo+domain.hi)/2,range:domain.hi-domain.lo}:mode==='time'?{inst,mode,x:e.clientX,center:(view.start+view.end)/2,start:view.start,end:view.end}:{inst,mode,x:e.clientX,y:e.clientY,start:view.start,end:view.end,manual:manual?{...manual}:{center:(domain.lo+domain.hi)/2,range:domain.hi-domain.lo},wasManual:!!manual};canvas.setPointerCapture(e.pointerId);canvas.style.cursor=mode==='price'?'ns-resize':mode==='time'?'ew-resize':'grabbing'};
-    const onUp=()=>{state.pan=null;canvas.style.cursor='crosshair'};
+    const onUp=()=>{
+      const drag=state.dragLine;state.pan=null;canvas.style.cursor='crosshair';
+      if(drag?.inst===inst){state.dragLine=null;scheduleDraw([inst]);if(Math.abs(drag.price-drag.origin)>=(drag.drag.tick||.05)/2)tradeLineDrag?.(drag.drag,Number(drag.price.toFixed(2)))}
+    };
     const onWheel=e=>{
       e.preventDefault();const view=viewFor(inst),span=view.end-view.start,max=Math.max(0,points.length-1),limit=max+rightPadding(view),min=Math.min(max,frame==='1m'?24:frame==='5m'?14:6);
       const next=clamp(span+(e.deltaY>0?6:-6),min,limit),ratio=clamp((e.clientX-canvas.getBoundingClientRect().left-8)/(canvas.clientWidth-66),0,1),center=view.start+span*ratio;

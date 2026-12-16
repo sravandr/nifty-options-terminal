@@ -261,3 +261,79 @@ test('chart trade lines: a line with a label inside the range, an edge label wit
   assert.deepEqual(hits[0].close, { symbol: CE, productType: 'MARGIN' });
   assert.equal(hits[0].x + hits[0].w, plot.x + plot.w - 4);         // right-aligned beside the axis
 });
+
+test('chart: a draggable line reports a grab area along the line and on its label; fills are drawn on their bars', async () => {
+  const { drawTradeLines, drawTradeMarks, barIndexAt } = await import('../dist/charts.js');
+  const ctx = { save() {}, restore() {}, setLineDash() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fillRect() {}, closePath() {}, fill() {},
+    measureText: text => ({ width: text.length * 6 }), fillText() {} };
+  const plot = { x: 8, y: 10, w: 300, h: 200 }, yOf = price => 10 + (120 - price) / 40 * 200;
+  const hits = [], drag = { id: 'PP1', role: 'stop', name: 'SL', tick: 0.05 };
+  drawTradeLines(ctx, plot, yOf, [{ price: 90, label: 'SL 65 @ 90.00', color: '#e07883', drag }, { price: 70, label: 'off', color: '#e07883', drag },
+    { mark: true, time: 100, price: 95, side: 1 }], hits);
+  assert.equal(hits.length, 2);                                     // the line (±4 px) and its label; none for the off-range one
+  assert.ok(hits.every(h => h.drag === drag && h.price === 90));
+  assert.deepEqual([hits[0].x, hits[0].w, hits[0].y, hits[0].h], [8, 300, Math.round(yOf(90)) - 4, 8]);
+  const points = [{ time: 0 }, { time: 60 }, { time: 120 }];
+  assert.deepEqual([barIndexAt(points, -5), barIndexAt(points, 0), barIndexAt(points, 119), barIndexAt(points, 500)], [-1, 0, 1, 2]);
+  const marks = [{ time: 61, price: 95, side: 1 }, { time: 130, price: 100, side: -1 }, { time: 125, price: 300, side: 1 }, { time: -10, price: 95, side: 1 }];
+  assert.equal(drawTradeMarks({ ...ctx }, plot, yOf, i => 8 + i * 10, points, 0, 2, marks, 10), 2);   // off-range price and pre-chart time skipped
+});
+
+test('positions: stop-loss and target with Add / Edit and BE; the editor; and an unprotected warning in the book', () => {
+  const quotes = { [CE]: { ltp: 110 } };
+  const bare = renderTradesPage({ trading: paper(), quotes });
+  assert.match(bare, /SL \/ TARGET/);
+  assert.match(bare, /no SL<\/span><\/span><button[^>]*data-action="protect-edit"[^>]*>Add</);
+  assert.match(bare, /data-action="protect-breakeven" data-key="NSE:NIFTY26D2225000CE\|INTRADAY" data-price="100" (?!disabled)/);
+  const guarded = paper({ positions: [{ ...paper().positions[0], stopLoss: 95, target: 130, tick: 0.05 }] });
+  const page = renderTradesPage({ trading: guarded, quotes });
+  assert.match(page, /SL ₹95\.00 · TGT ₹130\.00<\/span><button[^>]*>Edit</);
+  const losing = renderTradesPage({ trading: guarded, quotes: { [CE]: { ltp: 90 } } });
+  assert.match(losing, /data-action="protect-breakeven"[^>]*disabled title="Only while the position is in profit"/);
+  const editing = renderTradesPage({ trading: guarded, quotes, protect: { key: `${CE}|INTRADAY`, stopLoss: '96', target: '', error: 'Stop-loss must be below the last price ₹95' } });
+  assert.match(editing, /data-protect-edit="stopLoss" value="96"/);
+  assert.match(editing, /data-action="protect-save"/);
+  assert.match(editing, /Stop-loss must be below the last price/);
+  assert.match(renderTicketBook(paper(), quotes), /intraday · <span class="negative">no SL<\/span>/);
+  assert.match(renderTicketBook(guarded, quotes), /intraday · SL ₹95\.00 · TGT ₹130\.00/);
+});
+
+test('a stop-loss that triggered but did not fill is flagged in the strip with an Exit now button', () => {
+  const stuck = paper({ stuckStops: [{ id: 'PP261216-00004', symbol: CE, label: spec.label, side: -1, stopPrice: 95, limitPrice: 92.15, ltp: 90 }] });
+  const strip = tradeStrip(stuck, {});
+  assert.match(strip, /SL NOT FILLED/);
+  assert.match(strip, /role="alert".*22 Dec 26 25000 CE triggered at ₹95\.00, limit ₹92\.15, last ₹90\.00/);
+  assert.match(strip, /data-action="stuck-exit" data-id="PP261216-00004" title="Move this order's limit to the bid/);
+  assert.doesNotMatch(tradeStrip(paper(), {}), /stuck|NOT FILLED/);
+});
+
+test('PnL history shows round-trip stats, the go-live check and breakdowns; the Risk tab chooses the fill model', () => {
+  const stats = { trips: 4, wins: 2, losses: 2, winRate: 0.5, avgWin: 1200, avgLoss: -500, expectancy: 350, net: 1400, maxDrawdown: 800, profitFactor: 2.4,
+    sessions: 3, bySetup: { ORB: { trips: 2, winRate: 1, expectancy: 900, net: 1800 }, manual: { trips: 2, winRate: 0, expectancy: -200, net: -400 } }, byHour: { '10:00': { trips: 4, winRate: 0.5, expectancy: 350, net: 1400 } } };
+  const page = renderTradesPage({ trading: paper(), tab: 'pnl', history: { days: [{ date: '2026-12-16', realized: 1600, charges: 200, net: 1400, trades: 8, turnover: 50000 }], stats } });
+  assert.match(page, /ROUND TRIPS<\/span><b class="">4<\/b><small>2 won · 2 lost · 3 sessions/);
+  assert.match(page, /WIN RATE<\/span><b class="">50%/);
+  assert.match(page, /EXPECTANCY<\/span><b class="positive">\+₹350/);
+  assert.match(page, /MAX DRAWDOWN<\/span><b class="negative">−₹800/);
+  assert.match(page, /Go-live check:<\/b> 3 of 20 sessions · expectancy after charges \+₹350 ✓ — keep trading on paper/);
+  assert.match(page, /BY SETUP.*<td>ORB<\/td><td>2<\/td><td>100%<\/td>/s);
+  assert.match(page, /BY HOUR OPENED \(IST\).*<td>10:00<\/td>/s);
+  const ready = renderTradesPage({ trading: paper(), tab: 'pnl', history: { days: [{ date: '2026-12-16', realized: 1, charges: 0, net: 1, trades: 2, turnover: 1 }], stats: { ...stats, sessions: 25 } } });
+  assert.match(ready, /class="go-live ready".*paper results support moving to live/);
+  const risk = renderTradesPage({ trading: paper(), tab: 'risk' });
+  assert.match(risk, /<select data-risk-field="fillModel"[^>]*><option value="realistic" selected>Realistic<\/option><option value="touch" >Touch/);
+});
+
+test('chart: labels pinned to the same edge, or at close prices, are stacked instead of overlapping', async () => {
+  const { drawTradeLines } = await import('../dist/charts.js');
+  const boxes = [];
+  const ctx = { save() {}, restore() {}, setLineDash() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, strokeRect() {}, fillText() {},
+    measureText: text => ({ width: text.length * 6 }), fillRect(x, y, w, h) { if (h === 16 && w > 16) boxes.push(y); } };
+  const plot = { x: 8, y: 10, w: 300, h: 200 }, yOf = price => 10 + (120 - price) / 40 * 200;
+  drawTradeLines(ctx, plot, yOf, [{ price: 50, label: 'LONG', color: '#34bfa4' }, { price: 50, label: 'SL', color: '#e07883' },
+    { price: 100, label: 'BUY 65', color: '#fff' }, { price: 100.5, label: 'TGT 65', color: '#fff' }]);
+  assert.equal(boxes[0], plot.y + plot.h - 16);                    // the first keeps the edge
+  assert.equal(boxes[1], plot.y + plot.h - 34);                    // the second sits just above it
+  assert.ok(Math.abs(boxes[2] - boxes[3]) >= 17);
+  assert.ok(boxes.every(y => y >= plot.y && y <= plot.y + plot.h - 16));
+});

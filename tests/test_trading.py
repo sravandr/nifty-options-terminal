@@ -163,6 +163,30 @@ class LifecycleTests(DeskCase):
         self.assertAlmostEqual(snap["funds"]["realized"], round(gross - snap["charges"], 2), places=2)
         self.assertEqual(self.desk.history()["days"][0]["net"], round(gross - snap["charges"], 2))
 
+    def test_charges_and_positions_are_worked_out_again_only_after_a_fill_or_a_new_day(self):
+        self.tick(ltp=100.0, bid=99.9, ask=100.0)
+        self.order(limitPrice=100.0)
+        calls = []
+        real = trading.trade_charges
+        trading.trade_charges = lambda trades, *a, **k: calls.append(len(trades)) or real(trades, *a, **k)
+        self.desk._ledger_cache = None                                     # count from an empty cache
+        try:
+            first = self.desk.snapshot()
+            self.desk.snapshot(); self.desk.positions(); self.desk.history()
+            self.assertEqual(calls, [1])                                   # one computation for all four
+            self.desk.positions()[(CE, "INTRADAY")]["netQty"] = 999       # a caller's change never reaches the cache
+            self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 65)
+            self.tick(ltp=110.0, bid=110.0, ask=110.1)
+            self.order(side="SELL", limitPrice=110.0)                      # a fill: worked out again
+            after = self.desk.snapshot()
+            self.assertEqual(calls, [1, 2])
+            self.assertGreater(after["charges"], first["charges"])
+            self.clock.now = at(10, 0, day=17)                             # a new day: today's figures start again
+            self.assertEqual(self.desk.snapshot()["charges"], 0)
+            self.assertEqual(calls, [1, 2, 2])
+        finally:
+            trading.trade_charges = real
+
     def test_repeated_client_id_never_sends_twice(self):
         first = self.desk.place({"clientId": "same", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 90})
         again = self.desk.place({"clientId": "same", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 90})
@@ -445,6 +469,152 @@ class PositionTests(unittest.TestCase):
         self.assertEqual(contract_specs(master), {CE: {"lot": 65, "tick": 0.05, "freeze": 1755, "upper": 6607.8,
                                                        "lower": 5246.9, "expiry": 1797933600,
                                                        "label": "NIFTY 22 Dec 26 25000 CE"}})
+
+
+class RealisticFillTests(DeskCase):
+    def quote(self, **q):
+        self.quotes[CE] = q
+        if CE in self.desk.watching:
+            self.desk.on_quote(CE, q)
+
+    def test_a_buy_fills_only_the_lots_quoted_at_the_ask_and_waits_for_the_rest(self):
+        placed = self.order(qty=195)                                       # 3 lots resting at 100
+        self.quote(ltp=100.2, bid=100.0, ask=100.0, askSize=140)           # 2 lots on offer (140 // 65)
+        order = self.desk.find(placed["id"])
+        self.assertEqual((order["status"], order["filledQty"]), (PENDING, 130))
+        self.quote(ltp=100.0, bid=99.9, ask=100.0, askSize=30)             # less than a lot: nothing
+        self.assertEqual(self.desk.find(placed["id"])["filledQty"], 130)
+        self.quote(ltp=100.0, bid=99.9, ask=99.95, askSize=500)
+        order = self.desk.find(placed["id"])
+        self.assertEqual((order["status"], order["filledQty"]), (FILLED, 195))
+        self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 195)
+
+    def test_a_touch_of_the_limit_is_not_a_fill_but_a_tick_through_is(self):
+        placed = self.order()
+        self.quote(ltp=100.0)                                             # traded at the limit: still queued
+        self.assertEqual(self.desk.find(placed["id"])["status"], PENDING)
+        self.quote(ltp=99.95)                                             # a tick through: filled at the limit
+        self.assertEqual(self.desk.find(placed["id"])["tradedPrice"], 100.0)
+
+    def test_the_touch_model_fills_on_a_touch(self):
+        self.desk.update_settings({"fillModel": "touch"})
+        placed = self.order(qty=195)
+        self.quote(ltp=100.0)
+        self.assertEqual(self.desk.find(placed["id"])["status"], FILLED)
+        with self.assertRaises(OrderRejected):
+            self.desk.update_settings({"fillModel": "magic"})
+        self.assertEqual(self.desk.snapshot()["settings"]["fillModel"], "touch")
+
+
+class ProtectionTests(DeskCase):
+    def long(self):
+        self.quotes[CE] = {"ltp": 100.0, "bid": 99.9, "ask": 100.0}
+        self.order(limitPrice=100.0)
+        return self.desk.snapshot()["positions"][0]
+
+    def test_an_open_position_gets_a_stop_loss_and_target_then_moves_and_removes_them(self):
+        self.assertIsNone(self.long()["stopLoss"])
+        self.clock.mono += 1
+        result = self.desk.protect(CE, "INTRADAY", {"stopLoss": 90.0, "target": 120.0})
+        self.assertEqual((result["stopLoss"], result["target"]), (90.0, 120.0))
+        stop = self.desk.find(result["stopId"])
+        self.assertEqual((stop["side"], stop["type"], stop["qty"], stop["limitPrice"]), (SELL, 4, 65, 87.3))
+        self.tick(ltp=104.0, bid=103.9, ask=104.0)                       # in profit: the stop can go to breakeven
+        self.clock.mono += 1
+        moved = self.desk.protect(CE, "INTRADAY", {"stopLoss": 100.0})       # breakeven: modified in place
+        self.assertEqual((moved["stopId"], moved["stopLoss"], moved["target"]), (result["stopId"], 100.0, 120.0))
+        self.assertEqual(self.desk.find(result["stopId"])["limitPrice"], 97.0)
+        self.clock.mono += 1
+        removed = self.desk.protect(CE, "INTRADAY", {"target": None})
+        self.assertIsNone(removed["target"])
+        self.assertEqual(self.desk.find(result["targetId"])["status"], CANCELLED)
+        position = self.desk.snapshot()["positions"][0]
+        self.assertEqual((position["stopLoss"], position["target"]), (100.0, None))
+
+    def test_the_stop_loss_closes_the_position_and_cancels_the_target(self):
+        self.long()
+        self.clock.mono += 1
+        result = self.desk.protect(CE, "INTRADAY", {"stopLoss": 95.0, "target": 110.0})
+        self.tick(ltp=94.5, bid=94.5, ask=94.6)
+        self.assertEqual(self.desk.find(result["stopId"])["status"], FILLED)
+        self.assertEqual(self.desk.find(result["targetId"])["status"], CANCELLED)
+        self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 0)
+
+    def test_prices_on_the_wrong_side_of_the_last_price_are_refused(self):
+        self.long()
+        for changes, message in (({"stopLoss": 100.5}, "below the last price"), ({"target": 99.0}, "above the last price"),
+                                 ({"stopLoss": 90.03}, "steps of")):
+            self.clock.mono += 1
+            with self.assertRaisesRegex(OrderRejected, message):
+                self.desk.protect(CE, "INTRADAY", changes)
+        with self.assertRaisesRegex(OrderRejected, "No open position"):
+            self.desk.protect(PE, "INTRADAY", {"stopLoss": 50.0})
+
+    def test_a_short_position_s_stop_sits_above(self):
+        self.quotes[CE] = {"ltp": 100.0, "bid": 100.0, "ask": 100.1}
+        self.order(side="SELL", limitPrice=100.0)
+        self.clock.mono += 1
+        result = self.desk.protect(CE, "INTRADAY", {"stopLoss": 110.0, "target": 80.0})
+        stop = self.desk.find(result["stopId"])
+        self.assertEqual((stop["side"], stop["limitPrice"]), (BUY, 113.3))
+
+    def test_a_stop_that_gaps_past_its_limit_is_flagged_and_exit_now_fills_it(self):
+        self.long()
+        self.clock.mono += 1
+        stop_id = self.desk.protect(CE, "INTRADAY", {"stopLoss": 95.0})["stopId"]
+        self.tick(ltp=90.0, bid=90.0, ask=90.1)                           # triggered, but 90 is below the 92.15 limit
+        self.assertEqual(self.desk.find(stop_id)["status"], PENDING)
+        self.desk.housekeeping()
+        self.assertEqual(self.desk.snapshot()["stuckStops"], [])           # not yet: under three seconds
+        changes = []
+        self.desk.listeners.append(changes.append)
+        self.clock.now += 4
+        self.desk.housekeeping()
+        stuck = self.desk.snapshot()["stuckStops"]
+        self.assertEqual([(s["id"], s["ltp"]) for s in stuck], [(stop_id, 90.0)])
+        self.assertIn("stuck", changes)
+        with self.assertRaisesRegex(OrderRejected, "already triggered"):
+            self.desk.protect(CE, "INTRADAY", {"stopLoss": 85.0})
+        self.clock.mono += 1
+        self.desk.chase(stop_id)
+        order = self.desk.find(stop_id)
+        self.assertEqual((order["status"], order["tradedPrice"]), (FILLED, 90.0))
+        self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 0)
+        self.desk.housekeeping()
+        self.assertEqual(self.desk.snapshot()["stuckStops"], [])
+
+    def test_only_orders_that_reduce_a_position_can_be_chased(self):
+        placed = self.order(limitPrice=90.0)
+        with self.assertRaisesRegex(OrderRejected, "reduces a position"):
+            self.desk.chase(placed["id"])
+
+
+class StatsTests(unittest.TestCase):
+    def trade(self, side, qty, price, minute, symbol=CE, tag=None):
+        return {"tradeId": f"t{minute}", "orderId": f"o{minute}", "symbol": symbol, "productType": "INTRADAY",
+                "side": side, "qty": qty, "price": price, "at": at(10, minute), "tag": tag}
+
+    def test_round_trips_split_on_a_flip_and_add_up_to_the_day(self):
+        trades = [self.trade(BUY, 130, 100, 0, tag="ORB"), self.trade(SELL, 65, 110, 5), self.trade(SELL, 130, 120, 10),
+                  self.trade(BUY, 65, 100, 20)]
+        trips = trading.round_trips(trades)
+        self.assertEqual([(t["side"], t["qty"], t["tag"], t["gross"]) for t in trips],
+                         [("LONG", 130, "ORB", 65 * 10 + 65 * 20), ("SHORT", 65, None, 65 * 20)])
+        total = sum(t["net"] for t in trips)
+        self.assertAlmostEqual(total, daily_pnl(trades)[0]["net"], places=1)
+
+    def test_stats_report_win_rate_expectancy_and_drawdown(self):
+        trades = []
+        for i, (entry, exit_, tag) in enumerate([(100, 110, "ORB"), (100, 90, "ORB"), (100, 95, None), (100, 120, None)]):
+            trades += [self.trade(BUY, 65, entry, i * 10, tag=tag), self.trade(SELL, 65, exit_, i * 10 + 5)]
+        stats = trading.trip_stats(trading.round_trips(trades))
+        self.assertEqual((stats["trips"], stats["wins"], stats["winRate"], stats["sessions"]), (4, 2, 0.5, 1))
+        nets = [t["net"] for t in sorted(trading.round_trips(trades), key=lambda t: t["closed"])]
+        self.assertEqual(stats["maxDrawdown"], round(-(nets[1] + nets[2]), 2))
+        self.assertEqual(stats["expectancy"], round(sum(nets) / 4, 2))
+        self.assertEqual(set(stats["bySetup"]), {"ORB", "manual"})
+        self.assertEqual(stats["bySetup"]["ORB"]["trips"], 2)
+        self.assertEqual(set(stats["byHour"]), {"10:00"})
 
 
 if __name__ == "__main__":

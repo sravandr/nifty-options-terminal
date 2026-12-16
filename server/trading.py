@@ -42,9 +42,12 @@ CANCELLED, FILLED, TRANSIT, REJECTED, PENDING = 1, 2, 4, 5, 6
 ORDER_RATE_PER_SECOND = 4          # hard cap on order actions, well below the exchange's 10/s
 SQUARE_OFF_MINUTE = 15 * 60 + 20   # INTRADAY positions are closed from 15:20 IST, as FYERS does
 STOP_LIMIT_BUFFER = 0.03           # an exit stop's limit sits 3% beyond its trigger
+STUCK_STOP_SECONDS = 3             # a triggered stop-loss still unfilled after this long is flagged on the page
+FILL_MODELS = ("realistic", "touch")
 SHORT_MARGIN_RATE = 0.12           # approximate SPAN + exposure for short options and futures
 DEFAULT_SETTINGS = {"capital": 500000.0, "maxDailyLoss": 10000.0, "maxLotsPerOrder": 10,
-                    "maxOpenPositions": 5, "slippageTicks": 0, "confirm": True}
+                    "maxOpenPositions": 5, "slippageTicks": 0, "confirm": True,
+                    "fillModel": "realistic"}
 SETTING_LIMITS = {"capital": (10000, 1e9), "maxDailyLoss": (0, 1e8), "maxLotsPerOrder": (1, 500),
                   "maxOpenPositions": (1, 100), "slippageTicks": (0, 50)}
 
@@ -193,15 +196,16 @@ def trade_charges(trades: list[dict], rates: dict = CHARGE_RATES) -> list[dict]:
     return out
 
 
-def build_positions(trades: list[dict], now: float) -> dict[tuple[str, str], dict]:
+def build_positions(trades: list[dict], now: float, charges: list[dict] | None = None) -> dict[tuple[str, str], dict]:
     """Average-cost positions per (symbol, product) from fills in time order.
 
     A fill that reduces the position realises (price - average) x quantity; one that crosses
-    through zero opens the remainder at its own price.
+    through zero opens the remainder at its own price. `charges` (from trade_charges) is worked
+    out here when not given.
     """
     today = ist_day(now)
     book: dict[tuple[str, str], dict] = {}
-    charges = trade_charges(trades)
+    charges = trade_charges(trades) if charges is None else charges
     for trade, charge in zip(trades, charges):
         key = (trade["symbol"], trade["productType"])
         p = book.setdefault(key, {"symbol": trade["symbol"], "productType": trade["productType"], "netQty": 0,
@@ -243,11 +247,11 @@ def build_positions(trades: list[dict], now: float) -> dict[tuple[str, str], dic
     return book
 
 
-def daily_pnl(trades: list[dict]) -> list[dict]:
+def daily_pnl(trades: list[dict], charges: list[dict] | None = None) -> list[dict]:
     """Realised profit per IST day (average-cost), with the day's charges and the net, oldest first."""
     days: dict[int, dict] = {}
     book: dict[tuple[str, str], list] = {}
-    charges = trade_charges(trades)
+    charges = trade_charges(trades) if charges is None else charges
     for trade, charge in zip(trades, charges):
         key = (trade["symbol"], trade["productType"])
         net, avg = book.get(key, (0, 0.0))
@@ -275,6 +279,82 @@ def daily_pnl(trades: list[dict]) -> list[dict]:
                     "turnover": round(day["turnover"], 2), "charges": round(day["charges"], 2),
                     "net": round(day["realized"] - day["charges"], 2)})
     return out
+
+
+def round_trips(trades: list[dict], charges: list[dict] | None = None) -> list[dict]:
+    """Each position from flat back to flat, with its gross and net profit (average-cost) and charges.
+
+    A trade that flips a position closes one round trip and opens the next; its charges are split by
+    quantity. The setup is the tag of the order that opened the position; still-open positions are left out.
+    """
+    charges = trade_charges(trades) if charges is None else charges
+    open_: dict[tuple[str, str], dict] = {}
+    done = []
+    for trade, charge in sorted(zip(trades, charges), key=lambda pair: pair[0]["at"]):
+        key = (trade["symbol"], trade["productType"])
+        qty, price, signed = trade["qty"], trade["price"], trade["qty"] * trade["side"]
+        trip = open_.get(key)
+        cost = charge["total"]
+        if trip is None or (trip["net"] > 0) == (signed > 0):
+            if trip is None:
+                trip = open_[key] = {"symbol": trade["symbol"], "label": trade.get("label") or trade["symbol"],
+                                     "productType": trade["productType"], "side": "LONG" if signed > 0 else "SHORT",
+                                     "opened": trade["at"], "tag": trade.get("tag") or None, "net": 0, "avg": 0.0,
+                                     "gross": 0.0, "charges": 0.0, "qty": 0}
+            trip["avg"] = (abs(trip["net"]) * trip["avg"] + qty * price) / (abs(trip["net"]) + qty)
+            trip["net"] += signed
+            trip["qty"] = max(trip["qty"], abs(trip["net"]))
+            trip["charges"] += cost
+            continue
+        closing = min(qty, abs(trip["net"]))
+        trip["gross"] += (price - trip["avg"]) * closing * (1 if trip["net"] > 0 else -1)
+        trip["charges"] += cost * closing / qty
+        trip["net"] += closing * (1 if signed > 0 else -1)
+        if trip["net"] == 0:
+            open_.pop(key)
+            done.append({"symbol": trip["symbol"], "label": trip["label"], "productType": trip["productType"],
+                         "side": trip["side"], "qty": trip["qty"], "tag": trip["tag"], "opened": trip["opened"],
+                         "closed": trade["at"], "gross": round(trip["gross"], 2), "charges": round(trip["charges"], 2),
+                         "net": round(trip["gross"] - trip["charges"], 2)})
+            rest = qty - closing
+            if rest:
+                open_[key] = {"symbol": trip["symbol"], "label": trip["label"], "productType": trip["productType"],
+                              "side": "LONG" if signed > 0 else "SHORT", "opened": trade["at"],
+                              "tag": trade.get("tag") or None, "net": rest * (1 if signed > 0 else -1),
+                              "avg": price, "gross": 0.0, "charges": cost * rest / qty, "qty": rest}
+    return done
+
+
+def _summary(trips: list[dict]) -> dict:
+    wins = [t["net"] for t in trips if t["net"] > 0]
+    losses = [t["net"] for t in trips if t["net"] <= 0]
+    total = sum(t["net"] for t in trips)
+    return {"trips": len(trips), "wins": len(wins), "losses": len(losses),
+            "winRate": round(len(wins) / len(trips), 4) if trips else None,
+            "avgWin": round(sum(wins) / len(wins), 2) if wins else None,
+            "avgLoss": round(sum(losses) / len(losses), 2) if losses else None,
+            "expectancy": round(total / len(trips), 2) if trips else None, "net": round(total, 2)}
+
+
+def trip_stats(trips: list[dict]) -> dict:
+    """Win rate, average win and loss, expectancy (net per round trip, after charges) and the largest
+    drawdown of the running net, overall and by setup and by the hour the trip was opened (IST)."""
+    ordered = sorted(trips, key=lambda t: t["closed"])
+    peak = running = drawdown = 0.0
+    for trip in ordered:
+        running += trip["net"]
+        peak = max(peak, running)
+        drawdown = max(drawdown, peak - running)
+    gains = sum(t["net"] for t in trips if t["net"] > 0)
+    pains = -sum(t["net"] for t in trips if t["net"] < 0)
+    groups = lambda key: {name: _summary([t for t in trips if key(t) == name])
+                          for name in sorted({key(t) for t in trips}, key=str)}
+    hour = lambda t: datetime.fromtimestamp(t["opened"], IST).strftime("%H:00")
+    return {**_summary(trips), "maxDrawdown": round(drawdown, 2),
+            "profitFactor": round(gains / pains, 2) if pains else None,
+            "best": max((t["net"] for t in trips), default=None), "worst": min((t["net"] for t in trips), default=None),
+            "sessions": len({ist_day(t["closed"]) for t in trips}),
+            "bySetup": groups(lambda t: t["tag"] or "manual"), "byHour": groups(hour)}
 
 
 def check_trigger(order: dict, ltp: float | None):
@@ -320,20 +400,24 @@ class NoneBroker(Broker):
 class PaperBroker(Broker):
     """A local simulator that applies the exchange's rules and fills limit orders from live ticks.
 
-    Fills: a buy fills when the ask (or, without an ask, the last trade) reaches its limit, at the
-    ask, or at the limit when only the last trade crossed it; sells mirror this with the bid. An
-    optional slippage of N ticks makes the price worse, never past the limit. Queue position,
-    partial fills and price impact are not modelled, so illiquid strikes fill better than they would.
+    Fills (fill model "realistic", the default): a buy fills when the ask reaches its limit, at the ask,
+    for at most the quantity quoted at the ask (whole lots; the rest waits for later ticks, so thin
+    strikes fill partly); without an ask it fills only when the last trade is a full tick through
+    the limit, since a touch alone leaves a resting order in the queue. Sells mirror this with the
+    bid. Fill model "touch" (the older, optimistic one) fills everything as soon as the last trade
+    reaches the limit. An optional slippage of N ticks makes the price worse, never past the limit.
+    Queue position and price impact are not modelled beyond this.
     State is rebuilt at start-up from the order log; every change is written there first.
     """
 
     mode = "paper"
 
-    def __init__(self, record, specs, clock=time.time, slippage=lambda: 0):
+    def __init__(self, record, specs, clock=time.time, slippage=lambda: 0, fill_model=lambda: "touch"):
         self.record = record            # record(event, order_id, data) -> appends to the log
         self.specs = specs              # specs(symbol) -> contract details or None
         self.clock = clock
         self.slippage = slippage
+        self.fill_model = fill_model
         self._orders: dict[str, dict] = {}
         self._trades: list[dict] = []
         self.working: dict[str, list[dict]] = {}   # symbol -> open orders (the tick path reads only this)
@@ -441,6 +525,7 @@ class PaperBroker(Broker):
         ltp, bid, ask = _float(quote.get("ltp")), _float(quote.get("bid")), _float(quote.get("ask"))
         if not ltp or ltp <= 0:
             return
+        realistic = self.fill_model() == "realistic"
         for order in list(orders):
             side, limit = order["side"], order["limitPrice"]
             if not order["triggered"]:
@@ -449,30 +534,32 @@ class PaperBroker(Broker):
                     self._apply("triggered", order["id"], {"ltp": ltp})
                 else:
                     continue
-            if side == BUY:
-                if ask and ask > 0 and ask <= limit:
-                    price = ask
-                elif ltp <= limit:
-                    price = limit
-                else:
-                    continue
+            spec = self.specs(order["symbol"]) or {"tick": 0.05, "lot": 1}
+            quoted, size = (ask, quote.get("askSize")) if side == BUY else (bid, quote.get("bidSize"))
+            through = spec["tick"] if realistic else 0       # how far the last trade must pass the limit
+            if quoted and quoted > 0 and (quoted <= limit if side == BUY else quoted >= limit):
+                price = quoted
+            elif (ltp <= limit - through) if side == BUY else (ltp >= limit + through):
+                price, size = limit, None
             else:
-                if bid and bid > 0 and bid >= limit:
-                    price = bid
-                elif ltp >= limit:
-                    price = limit
-                else:
+                continue
+            qty = order["qty"] - order["filledQty"]
+            size = _float(size)
+            if realistic and size is not None:
+                lot = spec.get("lot") or 1
+                qty = min(qty, int(size // lot) * lot)
+                if qty <= 0:
                     continue
-            self._fill(order, price)
+            self._fill(order, price, qty)
 
-    def _fill(self, order: dict, price: float):
+    def _fill(self, order: dict, price: float, qty: int | None = None):
         spec = self.specs(order["symbol"]) or {"tick": 0.05}
         tick = spec["tick"]
         slip = (self.slippage() or 0) * tick
         if slip:
             price = min(order["limitPrice"], price + slip) if order["side"] == BUY else max(order["limitPrice"], price - slip)
         price = round_tick(price, tick)
-        qty = order["qty"] - order["filledQty"]
+        qty = order["qty"] - order["filledQty"] if qty is None else qty
         trade_id = f"{order['id']}-T{len([t for t in self._trades if t['orderId'] == order['id']]) + 1}"
         self._apply("fill", order["id"], {"tradeId": trade_id, "qty": qty, "price": price})
 
@@ -496,6 +583,7 @@ class PaperBroker(Broker):
                 order["message"] = data.get("message", "")
             elif event == "triggered":
                 order["triggered"] = True
+                order["triggeredAt"] = at
             elif event == "fill":
                 qty, price = data["qty"], data["price"]
                 done = order["filledQty"]
@@ -580,7 +668,8 @@ class TradingDesk:
             self.settings.update(self.log.setting("risk", {}) or {})
             self.kill = bool(self.log.setting("kill", False))
             broker = PaperBroker(self._record, self.specs, clock=self.clock,
-                                 slippage=lambda: self.settings.get("slippageTicks", 0))
+                                 slippage=lambda: self.settings.get("slippageTicks", 0),
+                                 fill_model=lambda: self.settings.get("fillModel", "realistic"))
             for event in self.log.events():
                 broker.replay(event)
                 self._replay(event)
@@ -596,6 +685,8 @@ class TradingDesk:
         self.clients: dict[str, str] = {}
         self.rejects: list[dict] = []
         self.plans: dict[str, dict] = {}
+        self._ledger_cache: tuple | None = None
+        self._stuck: tuple = ()
         self.deferred = []
         self.kill = False
         self.loss_lock_day = None
@@ -642,7 +733,7 @@ class TradingDesk:
         """Contracts the market socket must stream: open orders and open positions."""
         if self.mode == "none":
             return set()
-        held = {key[0] for key, p in build_positions(self.broker.trades(), self.clock()).items() if p["netQty"]}
+        held = {key[0] for key, p in self._ledger()["book"].items() if p["netQty"]}
         return set(self.broker.watching) | held
 
     # Orders ---------------------------------------------------------------------------------
@@ -804,8 +895,24 @@ class TradingDesk:
         return result
 
     # Risk -----------------------------------------------------------------------------------
+    def _ledger(self) -> dict:
+        """Trades with their charges, the positions built from them, and today's priced trades. Trades are
+        only ever appended, so this is worked out again only after a new fill, a new day or a new broker;
+        snapshots, risk checks and page loads in between reuse it."""
+        trades = self.broker.trades()
+        now = self.clock()
+        key = (id(self.broker), len(trades), trades[-1].get("tradeId") if trades else None, ist_day(now))
+        if self._ledger_cache is None or self._ledger_cache[0] != key:
+            charges = trade_charges(trades)
+            today = key[3]
+            todays = [(t, c) for t, c in zip(trades, charges) if ist_day(t["at"]) == today]
+            self._ledger_cache = (key, {"trades": trades, "charges": charges, "todays": todays,
+                                        "book": build_positions(trades, now, charges), "daily": None, "trips": None})
+        return self._ledger_cache[1]
+
     def positions(self) -> dict[tuple[str, str], dict]:
-        return build_positions(self.broker.trades(), self.clock())
+        # Copies, so a caller can never change the cached book.
+        return {key: dict(p) for key, p in self._ledger()["book"].items()}
 
     def _reducing(self, order: dict, book) -> bool:
         held = book.get((order["symbol"], order["productType"]))
@@ -918,6 +1025,10 @@ class TradingDesk:
             updated[key] = int(value) if key in ("maxLotsPerOrder", "maxOpenPositions", "slippageTicks") else value
         if "confirm" in changes:
             updated["confirm"] = bool(changes["confirm"])
+        if changes.get("fillModel") not in (None, ""):
+            if changes["fillModel"] not in FILL_MODELS:
+                raise OrderRejected("fillModel must be realistic or touch")
+            updated["fillModel"] = changes["fillModel"]
         self.settings = updated
         self.log.put_setting("risk", updated)
         self._record("settings", None, updated)
@@ -938,8 +1049,7 @@ class TradingDesk:
                                  "parent": group, "role": "target"})
             if plan.get("stopLoss") is not None:
                 trigger = plan["stopLoss"]
-                buffer = max(spec["tick"], trigger * STOP_LIMIT_BUFFER)
-                limit = round_tick(max(spec["tick"], trigger - buffer) if side == SELL else trigger + buffer, spec["tick"])
+                limit = stop_limit_price(trigger, side, spec["tick"])
                 self._send_auto({"symbol": order["symbol"], "side": side, "type": STOP_LIMIT, "qty": order["qty"],
                                  "limitPrice": limit, "stopPrice": trigger, "productType": order["productType"],
                                  "parent": group, "role": "stop"})
@@ -988,6 +1098,10 @@ class TradingDesk:
                 placed = order.get("placedAt") or now
                 if ist_day(placed) < day or (closed and minute_of_day(now) >= close_minute(now) and ist_day(placed) == day):
                     self.broker.cancel(order["id"], "Expired: a day order not filled by the close")
+        stuck = tuple(o["id"] for o in self.stuck_stops())
+        if stuck != self._stuck:
+            self._stuck = stuck
+            self._changed("stuck")
         if self.square_off_day != day and is_session_time(now) and minute_of_day(now) >= SQUARE_OFF_MINUTE:
             self.square_off_day = day
             self.square_off("Intraday square-off 15:20")
@@ -1028,6 +1142,105 @@ class TradingDesk:
                              "limitPrice": round_tick(price, spec["tick"]), "productType": prod})
         return requests
 
+    # Protection on open positions ---------------------------------------------------------
+    def stuck_stops(self) -> list[dict]:
+        """Stop-loss exits whose trigger was hit but which have not filled for STUCK_STOP_SECONDS: the price
+        went past their limit, so the position is no longer protected."""
+        now = self.clock()
+        return [o for o in self.broker.orders()
+                if o["status"] == PENDING and o.get("role") == "stop" and o.get("triggered")
+                and now - (o.get("triggeredAt") or now) >= STUCK_STOP_SECONDS]
+
+    def chase(self, order_id: str) -> dict:
+        """Move a pending exit's limit to the current bid (selling) or ask (buying), so it fills now."""
+        order = self.find(order_id)
+        if not order or order["status"] != PENDING:
+            raise OrderRejected("Order is not pending")
+        book = self.positions()
+        if not (order.get("role") in ("stop", "target") or self._reducing(order, book)):
+            raise OrderRejected("Only an order that reduces a position can be moved to the market price")
+        quote = self.quotes(order["symbol"]) or {}
+        tick = (self.specs(order["symbol"]) or {}).get("tick", 0.05)
+        price = _float(quote.get("bid" if order["side"] == SELL else "ask")) or _float(quote.get("ltp"))
+        if not price:
+            raise OrderRejected("No live price for this contract")
+        if order.get("type") == STOP_LIMIT and order.get("stopPrice"):
+            # A stop-limit's limit may not pass its trigger the wrong way.
+            price = min(price, order["stopPrice"]) if order["side"] == SELL else max(price, order["stopPrice"])
+        result = self.modify(order_id, {"limitPrice": round_tick(price, tick)})
+        self.broker.on_quote(order["symbol"], quote)
+        self._changed("chase")
+        return self.find(order_id) or result
+
+    def exits_for(self, symbol: str, product: str) -> dict:
+        """The pending stop-loss and target orders protecting one position."""
+        found = {"stop": [], "target": []}
+        for o in self.broker.orders():
+            if o["status"] == PENDING and o.get("role") in found and o["symbol"] == symbol and o["productType"] == product:
+                found[o["role"]].append(o)
+        return found
+
+    def protect(self, symbol: str, product: str, changes: dict) -> dict:
+        """Set, move or remove the stop-loss and target of an open position. `changes` holds stopLoss and/or
+        target: a price, or None to remove it; a key that is absent is left as it is. A single existing
+        exit order is modified in place (keeping its queue position); otherwise exits are placed afresh."""
+        if self.mode == "none":
+            raise TradingDisabled("Trading is off (Normal mode)")
+        held = self.positions().get((symbol, product))
+        if not held or not held["netQty"]:
+            raise OrderRejected("No open position to protect")
+        long = held["netQty"] > 0
+        side, qty = (SELL if long else BUY), abs(held["netQty"])
+        spec = self.specs(symbol) or {}
+        tick = spec.get("tick", 0.05)
+        ltp = _float((self.quotes(symbol) or {}).get("ltp"))
+        wanted = {}
+        for key, role in (("stopLoss", "stop"), ("target", "target")):
+            if key not in changes:
+                continue
+            price = _float(changes[key]) if changes[key] not in (None, "") else None
+            if price is not None:
+                if price <= 0 or not on_tick(price, tick):
+                    raise OrderRejected(f"{'Stop-loss' if role == 'stop' else 'Target'} must be a positive price in steps of ₹{tick:g}")
+                if ltp:
+                    below = (role == "stop") == long          # long stop and short target sit below the price
+                    if below and price >= ltp:
+                        raise OrderRejected(f"{'Stop-loss' if role == 'stop' else 'Target'} must be below the last price ₹{ltp:g}")
+                    if not below and price <= ltp:
+                        raise OrderRejected(f"{'Stop-loss' if role == 'stop' else 'Target'} must be above the last price ₹{ltp:g}")
+            wanted[role] = price
+        if not wanted:
+            raise OrderRejected("Give a stop-loss and/or target")
+        existing = self.exits_for(symbol, product)
+        group = next((o["parent"] for os in existing.values() for o in os if str(o.get("parent") or "").startswith("oco-")),
+                     None) or f"oco-pos-{symbol}-{product}-{self.counter + 1}"
+        for role, price in wanted.items():
+            orders = existing[role]
+            if role == "stop" and any(o.get("triggered") for o in orders):
+                raise OrderRejected("The stop-loss has already triggered; use Exit now instead")
+            if price is None:
+                for o in orders:
+                    self.cancel(o["id"], "Removed by user")
+                continue
+            prices = ({"stopPrice": price, "limitPrice": stop_limit_price(price, side, tick)} if role == "stop"
+                      else {"limitPrice": price})
+            if len(orders) == 1 and orders[0]["side"] == side:
+                self.modify(orders[0]["id"], {**prices, **({"qty": qty} if orders[0]["qty"] != qty else {})})
+                continue
+            for o in orders:
+                self.cancel(o["id"], "Replaced")
+            self.place({"clientId": f"protect-{role}-{symbol}-{product}-{self.counter + 1}", "symbol": symbol,
+                        "side": side, "type": STOP_LIMIT if role == "stop" else LIMIT, "qty": qty,
+                        "productType": product, "parent": group, "role": role, "tag": "protect", **prices})
+        self._changed("protect")
+        return self._protection(symbol, product)
+
+    def _protection(self, symbol: str, product: str) -> dict:
+        found = self.exits_for(symbol, product)
+        stop, target = found["stop"][:1], found["target"][:1]
+        return {"stopLoss": stop[0]["stopPrice"] if stop else None, "stopId": stop[0]["id"] if stop else None,
+                "target": target[0]["limitPrice"] if target else None, "targetId": target[0]["id"] if target else None}
+
     # Views ----------------------------------------------------------------------------------
     def snapshot(self) -> dict:
         """What the page needs: mode, limits, today's orders and trades, positions and funds."""
@@ -1040,10 +1253,18 @@ class TradingDesk:
                   if ist_day(o.get("updatedAt") or o.get("placedAt") or 0) == today or o["status"] == PENDING]
         orders.sort(key=lambda o: o.get("placedAt") or 0, reverse=True)
         positions = [{**p, "label": (self.specs(p["symbol"]) or {}).get("label") or p["symbol"],
-                      "lot": (self.specs(p["symbol"]) or {}).get("lot"), "expired": self._expired(p["symbol"])}
+                      "lot": (self.specs(p["symbol"]) or {}).get("lot"), "tick": (self.specs(p["symbol"]) or {}).get("tick"),
+                      "expired": self._expired(p["symbol"]),
+                      **(self._protection(p["symbol"], p["productType"]) if p["netQty"] else {})}
                      for p in book.values() if p["netQty"] or p["realizedToday"] or p["buyQty"] or p["sellQty"]]
-        all_trades = self.broker.trades()
-        todays = [(t, c) for t, c in zip(all_trades, trade_charges(all_trades)) if ist_day(t["at"]) == today]
+        stuck = []
+        for o in self.stuck_stops():
+            quote = self.quotes(o["symbol"]) or {}
+            stuck.append({"id": o["id"], "symbol": o["symbol"], "label": o.get("label") or o["symbol"],
+                          "productType": o["productType"], "side": o["side"], "stopPrice": o.get("stopPrice"),
+                          "limitPrice": o["limitPrice"], "ltp": _float(quote.get("ltp")),
+                          "since": o.get("triggeredAt")})
+        todays = self._ledger()["todays"]
         trades = [{**t, "charges": c["total"]} for t, c in todays]
         parts = {key: round(sum(c[key] for _, c in todays), 2) for key in CHARGE_PARTS}
         return {"mode": self.mode, "configured": self.configured or None, "settings": self.settings,
@@ -1054,14 +1275,27 @@ class TradingDesk:
                 "funds": self.funds(book), "dayPnl": self.day_pnl(book),
                 "charges": round(sum(t["charges"] for t in trades), 2), "chargeParts": parts,
                 "chargeRates": CHARGE_RATES,
+                "stuckStops": stuck,
                 "openOrders": sum(1 for o in orders if o["status"] == PENDING),
                 "openPositions": sum(1 for p in positions if p["netQty"])}
 
     def history(self) -> dict:
-        trades = self.broker.trades()
-        priced = [{**t, "charges": c["total"]} for t, c in zip(trades, trade_charges(trades))]
-        recent = sorted(priced, key=lambda t: t["at"], reverse=True)[:2000]
-        return {"mode": self.mode, "days": daily_pnl(trades), "trades": recent}
+        ledger = self._ledger()
+        trades, charges = ledger["trades"], ledger["charges"]
+        if ledger["daily"] is None:
+            ledger["daily"] = daily_pnl(trades, charges)
+        if ledger.get("trips") is None:
+            ledger["trips"] = round_trips(trades, charges)
+        trips = ledger["trips"]
+        recent = [{**t, "charges": c["total"]} for t, c in zip(trades[-2000:], charges[-2000:])]
+        return {"mode": self.mode, "days": ledger["daily"], "trades": recent[::-1],
+                "stats": trip_stats(trips), "trips": trips[-500:][::-1]}
+
+
+def stop_limit_price(trigger: float, side: int, tick: float) -> float:
+    """An exit stop's limit: STOP_LIMIT_BUFFER beyond the trigger, so it fills in an ordinary fast move."""
+    buffer = max(tick, trigger * STOP_LIMIT_BUFFER)
+    return round_tick(max(tick, trigger - buffer) if side == SELL else trigger + buffer, tick)
 
 
 def _order_number(order_id: str) -> int:

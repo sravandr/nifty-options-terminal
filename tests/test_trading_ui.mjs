@@ -11,8 +11,8 @@ const spec = { symbol: CE, lot: 65, tick: 0.05, maxQty: 1690, lower: 0.05, upper
 const paper = (extra = {}) => ({ mode: 'paper', configured: null, settings: { capital: 500000, maxDailyLoss: 10000, maxLotsPerOrder: 10, maxOpenPositions: 5, slippageTicks: 0, confirm: true },
   kill: false, lossLocked: false, rateLimit: 4, funds: { capital: 500000, realized: 0, used: 6500, available: 493500 }, openOrders: 0, openPositions: 1,
   orders: [], trades: [], charges: 0, positions: [{ symbol: CE, productType: 'INTRADAY', netQty: 65, avgPrice: 100, realizedToday: -130, label: spec.label, lot: 65 }], ...extra });
-const RATES = { brokerage: 20, brokerageRate: 0.0003, sebi: 0.000001, gst: 0.18,
-  option: { stt: 0.0015, exchange: 0.0003503, stamp: 0.00003 }, future: { stt: 0.0005, exchange: 0.0000173, stamp: 0.00002 } };
+const RATES = { brokerage: 20, sebi: 0.000001, gst: 0.18,
+  option: { stt: 0.0015, exchange: 0.0003553, stamp: 0.00003 }, future: { stt: 0.0005, exchange: 0.0000183, stamp: 0.00002, brokerageRate: 0.0003 } };
 
 test('live positions and day P&L use the latest quotes', () => {
   const quotes = { [CE]: { ltp: 110 } };
@@ -28,9 +28,10 @@ test('live positions and day P&L use the latest quotes', () => {
 });
 
 test('order charges match the collector\'s formula', () => {
-  // ₹13,000 option buy: brokerage 3.90, exchange 4.5539, SEBI 0.013, stamp 0.39, GST 18% of the first three.
-  assert.ok(Math.abs(orderCharges({ symbol: CE, side: 'BUY', qty: 130, price: 100 }, RATES) - 10.3814) < .001);
-  assert.ok(Math.abs(orderCharges({ symbol: CE, side: 'SELL', qty: 260, price: 110 }, RATES) - 64.88) < .01);
+  // ₹13,000 option buy: brokerage a flat ₹20, exchange 4.6189 (with IPFT), SEBI 0.013, stamp 0.39, GST 18% of the first three.
+  assert.ok(Math.abs(orderCharges({ symbol: CE, side: 'BUY', qty: 130, price: 100 }, RATES) - 29.4556) < .001);
+  assert.ok(Math.abs(orderCharges({ symbol: CE, side: 'SELL', qty: 260, price: 110 }, RATES) - 78.5244) < .001);
+  assert.ok(Math.abs(orderCharges({ symbol: 'NSE:NIFTY26DECFUT', side: 'BUY', qty: 1, price: 26000 }, RATES) - 10.3161) < .001);
   assert.ok(Number.isNaN(orderCharges({ symbol: CE, side: 'BUY', qty: 65, price: 100 }, null)));
 });
 

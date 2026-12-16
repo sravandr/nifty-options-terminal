@@ -159,9 +159,11 @@ class TradeLog:
 # note is the record). Brokerage is per executed order: ₹20 or 0.03% of its value, whichever is lower.
 # STT is on the sell side, stamp duty on the buy side; GST is 18% of brokerage, exchange and SEBI fees.
 CHARGE_RATES = {
-    "brokerage": 20.0, "brokerageRate": 0.0003, "sebi": 0.000001, "gst": 0.18,
-    "option": {"stt": 0.0015, "exchange": 0.0003503, "stamp": 0.00003},
-    "future": {"stt": 0.0005, "exchange": 0.0000173, "stamp": 0.00002},
+    # Brokerage per executed order: options a flat ₹20; futures ₹20 or 0.03% of the value, whichever is lower.
+    "brokerage": 20.0, "sebi": 0.000001, "gst": 0.18,
+    # Exchange includes NSE's IPFT charge (options ₹0.50 a lakh = 0.0005%; futures ₹0.10 a lakh = 0.0001%).
+    "option": {"stt": 0.0015, "exchange": 0.0003503 + 0.000005, "stamp": 0.00003},
+    "future": {"stt": 0.0005, "exchange": 0.0000173 + 0.000001, "stamp": 0.00002, "brokerageRate": 0.0003},
 }
 CHARGE_PARTS = ("brokerage", "stt", "exchange", "sebi", "stamp", "gst")
 
@@ -179,7 +181,9 @@ def trade_charges(trades: list[dict], rates: dict = CHARGE_RATES) -> list[dict]:
         value = trade["qty"] * trade["price"]
         kind = rates["option"] if str(trade["symbol"]).endswith(("CE", "PE")) else rates["future"]
         whole = order_value[order_of(index, trade)]
-        brokerage = min(rates["brokerage"], whole * rates["brokerageRate"]) * (value / whole if whole else 0)
+        rate = kind.get("brokerageRate")
+        per_order = rates["brokerage"] if rate is None else min(rates["brokerage"], whole * rate)
+        brokerage = per_order * (value / whole if whole else 0)
         part = {"brokerage": brokerage, "stt": value * kind["stt"] if trade["side"] == SELL else 0.0,
                 "exchange": value * kind["exchange"], "sebi": value * rates["sebi"],
                 "stamp": value * kind["stamp"] if trade["side"] == BUY else 0.0}

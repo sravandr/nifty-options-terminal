@@ -44,7 +44,8 @@ const partsTag=(gross,charges,digits,live=true)=>`<small class="pnl-parts"${live
 export function orderCharges({symbol,side,qty,price},rates){
   if(!rates||!(qty>0)||!(price>0))return NaN;
   const value=qty*price,kind=/(CE|PE)$/.test(symbol||'')?rates.option:rates.future,buy=side==='BUY'||side===1;
-  const brokerage=Math.min(rates.brokerage,value*rates.brokerageRate),exchange=value*kind.exchange,sebi=value*rates.sebi;
+  // Options: a flat ₹20 an order; futures: ₹20 or 0.03%, whichever is lower.
+  const brokerage=kind.brokerageRate==null?rates.brokerage:Math.min(rates.brokerage,value*kind.brokerageRate),exchange=value*kind.exchange,sebi=value*rates.sebi;
   return brokerage+(buy?0:value*kind.stt)+exchange+sebi+(buy?value*kind.stamp:0)+(brokerage+exchange+sebi)*rates.gst;
 }
 

@@ -400,19 +400,33 @@ class PositionTests(unittest.TestCase):
         p = build_positions(trades, now)[(CE, "INTRADAY")]
         self.assertEqual((p["netQty"], p["avgPrice"], p["realized"]), (-65, 110, 195 * 8))
         self.assertEqual(daily_pnl(trades), [{"date": "2026-12-16", "realized": 1560.0, "trades": 3, "turnover": 48490.0,
-                                              "charges": 80.76, "net": 1479.24}])
-        self.assertEqual((p["charges"], p["chargesToday"]), (80.76, 80.76))
+                                              "charges": 134.68, "net": 1425.32}])
+        self.assertEqual((p["charges"], p["chargesToday"]), (134.68, 134.68))
 
     def test_charges_per_trade(self):
-        # Worked by hand: a ₹13,000 option buy and a ₹28,600 option sell, each its own order.
+        # Worked by hand: a ₹13,000 option buy and a ₹28,600 option sell, each its own order. Option brokerage
+        # is a flat ₹20 an order (FYERS), not 0.03%: buy 20 + exch 4.6189 (0.03503% + IPFT 0.0005%) + SEBI 0.013
+        # + stamp 0.39 + GST 4.4337 (18% of brokerage, exchange and SEBI).
         buy, sell = trade_charges([
             {"orderId": "A", "symbol": CE, "side": BUY, "qty": 130, "price": 100},
             {"orderId": "B", "symbol": CE, "side": SELL, "qty": 260, "price": 110}])
-        self.assertEqual((buy["brokerage"], buy["stt"], buy["stamp"]), (3.9, 0, 0.39))
-        self.assertAlmostEqual(buy["exchange"], 4.5539, places=4)
-        self.assertAlmostEqual(buy["total"], 10.3814, places=3)
-        self.assertEqual((sell["stt"], sell["stamp"], sell["brokerage"]), (42.9, 0, 8.58))
-        self.assertAlmostEqual(sell["total"], 64.88, places=2)
+        self.assertEqual((buy["brokerage"], buy["stt"], buy["stamp"]), (20.0, 0, 0.39))
+        self.assertAlmostEqual(buy["exchange"], 4.6189, places=4)
+        self.assertAlmostEqual(buy["total"], 29.4556, places=3)
+        self.assertEqual((sell["stt"], sell["stamp"], sell["brokerage"]), (42.9, 0, 20.0))
+        self.assertAlmostEqual(sell["total"], 78.5244, places=3)
+        # One lot bought and sold at ₹180: ₹40 brokerage, ₹17.55 STT, ₹8.31 exchange + SEBI, ₹8.70 GST, ₹0.35 stamp.
+        round_trip = trade_charges([{"orderId": "X", "symbol": CE, "side": BUY, "qty": 65, "price": 180},
+                                    {"orderId": "Y", "symbol": CE, "side": SELL, "qty": 65, "price": 180}])
+        self.assertAlmostEqual(sum(t["total"] for t in round_trip), 74.94, places=2)
+        # The user's FYERS net-P&L table (16 Dec 2026), row by row, to the paisa.
+        def total(symbol, legs):
+            fills = [{"orderId": f"o{i}", "symbol": symbol, "side": s, "qty": q, "price": p} for i, (s, q, p) in enumerate(legs)]
+            return round(sum(c["total"] for c in trade_charges(fills)), 2)
+        self.assertEqual(total("NSE:NIFTY26D2225700PE", [(BUY, 65, 121.20), (SELL, 65, 118.95)]), 65.60)
+        self.assertEqual(total("NSE:NIFTY26D2225900CE", [(BUY, 65, 110.00), (SELL, 65, 110.75)]), 64.25)
+        self.assertEqual(total("NSE:NIFTY26D2225600PE", [(BUY, 65, 118.275), (BUY, 65, 118.275),
+                                                         (SELL, 65, 123.575), (SELL, 65, 123.575)]), 132.18)
         # Brokerage is ₹20 at most per order, shared across its fills by value.
         fills = trade_charges([{"orderId": "C", "symbol": CE, "side": BUY, "qty": 650, "price": 200},
                                {"orderId": "C", "symbol": CE, "side": BUY, "qty": 650, "price": 200}])
@@ -420,6 +434,8 @@ class PositionTests(unittest.TestCase):
         future = trade_charges([{"orderId": "D", "symbol": "NSE:NIFTY26DECFUT", "side": SELL, "qty": 65, "price": 26000}])[0]
         self.assertAlmostEqual(future["stt"], 65 * 26000 * 0.0005)
         self.assertEqual(future["brokerage"], 20.0)
+        small = trade_charges([{"orderId": "E", "symbol": "NSE:NIFTY26DECFUT", "side": BUY, "qty": 1, "price": 26000}])[0]
+        self.assertAlmostEqual(small["brokerage"], 7.8)                 # futures: 0.03% when below ₹20
 
     def test_contract_specs_from_the_fyers_master(self):
         master = {CE: {"underSym": "NIFTY", "minLotSize": 65, "tickSize": 0.05, "qtyFreeze": "1755",

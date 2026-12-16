@@ -17,6 +17,7 @@ import { chartIndicatorSettings, setChartIndicatorSettings, activeIndicatorCount
 import { defaultIndicatorSettings } from './indicators.js';
 import { PROFILE_COMPARISONS, spotProfileSettings, setSpotProfileSettings, spotProfileSnapshot } from './oi-profile.js';
 import { createNewsController, renderNewsPage } from './news.js';
+import { healthPill, healthPanel } from './health.js';
 import { tradingOf, tradingOn, tradeStrip, modeSwitch, tradeButtons, newTicket, renewTicketId, renderTicket, renderTicketPreview, ticketPreview, ticketRequest, ticketPrice, renderTradesPage, livePositions, dayPnl, TRADE_TABS } from './trading.js';
 
 const icons={
@@ -132,7 +133,6 @@ const newsController=createNewsController({isActive:()=>getRoute()==='/news'&&!d
 const toQuote=(side,strike,expiry)=>optionQuote(side,Number(strike),expiry);
 const k=q=>`${q.expiry}|${q.side}|${q.strike}`;
 const badge=(label,tone)=>`<span class="badge ${tone}"><i></i>${label}</span>`;
-const marketStatusBadge=market=>badge(market==='open'?'Market open':market==='closed'?'Market closed':'Market status unknown',market==='open'?'teal':'neutral');
 const opt=e=>EXPIRIES.map(x=>`<option value="${x}" ${x===e?'selected':''}>${x}</option>`).join('');
 const arrow=icon('arrow',14);
 const quickAnalysis=()=>renderQuickAnalysis({expiry:state.expiry,ce:state.ce,pe:state.pe,arrow});
@@ -151,15 +151,18 @@ const activityStatus=activity=>{
   }
   return {label:'History sync pending',short:'Sync pending',tone:'pending'};
 };
-const activityIndicator=activity=>{const status=activityStatus(activity);return `<span class="background-activity ${status.tone}" role="status" aria-live="polite" aria-label="${escapeHtml(status.label)}" title="${escapeHtml(status.label)}"><i></i><span>${status.short}</span></span>`};
 
+function healthInput(){
+  const feed=marketStatus(),mode=dataMode();
+  return {mode,market:feed?.market,online:navigator.onLine,activity:feed?.activity,activityText:activityStatus(feed?.activity).label,error:feed?.error||'',lastTick:feed?.lastTick,chainAt:mode==='demo'?'demo':AS_OF,open:state.healthOpen};
+}
+const healthMarkup=()=>{const input=healthInput();return healthPill(input)+(state.healthOpen?healthPanel(input):'')};
 function header(){
   const theme=document.documentElement.dataset.theme;
-  const feed=marketStatus(),mode=dataMode(),priceTime=feed?.lastTick?new Date(feed.lastTick*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
-  const statusLabel=mode==='demo'?'Demo data':mode==='setup'?'FYERS setup':mode==='login'?'Login required':mode==='live'?'Live':mode==='stale'?'Stale':'Offline';
+  const feed=marketStatus(),mode=dataMode();
   const connectAction=mode==='setup'?'<button type="button" class="small-button" data-action="show-fyers-setup">Connect FYERS</button>':mode==='login'?'<a class="small-button" href="/api/auth/start">Connect FYERS</a>':'';
   const strip=tradeStrip(tradingOf(feed),feed?.quotes),modes=`<div class="top-center">${feed?modeSwitch(tradingOf(feed)):''}</div>`;
-  return `<header class="topbar${strip?' trading-on':''}"><div class="top-left"><span class="brand-word">Terminal</span><span class="header-rule"></span><span class="underlying-name">NIFTY 50</span><label class="header-expiry"><span class="sr-only">Terminal expiry</span><select data-action="terminal-expiry">${opt(state.expiry)}</select>${icon('chevron',13)}</label></div>${modes}<div class="top-right">${strip}<div class="top-status-group">${activityIndicator(feed?.activity)}<span class="top-status">${marketStatusBadge(feed?.market)}</span><span class="top-status">${badge(navigator.onLine?'Online':'Offline',navigator.onLine?'teal':'neutral')}</span>${connectAction}<span class="status-toggle" title="${feed?.error||statusLabel}">${badge(statusLabel,mode==='live'?'teal':'amber')}</span></div><span class="top-asof">Price ${priceTime} · Chain ${mode==='demo'?'demo':AS_OF}</span><button type="button" class="top-icon-button" data-action="settings" title="Chart settings" aria-label="Chart settings" aria-expanded="${state.settingsOpen}">${icon('settings',18)}</button><button type="button" class="top-icon-button" data-action="theme" title="Toggle theme" aria-label="Toggle theme">${icon(theme==='dark'?'sun':'moon',18)}</button></div></header>`;
+  return `<header class="topbar${strip?' trading-on':''}"><div class="top-left"><span class="brand-word">Terminal</span><span class="header-rule"></span><span class="underlying-name">NIFTY 50</span><label class="header-expiry"><span class="sr-only">Terminal expiry</span><select data-action="terminal-expiry">${opt(state.expiry)}</select>${icon('chevron',13)}</label></div>${modes}<div class="top-right">${strip}<div class="health-wrap">${healthMarkup()}</div>${connectAction}<button type="button" class="top-icon-button" data-action="settings" title="Chart settings" aria-label="Chart settings" aria-expanded="${state.settingsOpen}">${icon('settings',18)}</button><button type="button" class="top-icon-button" data-action="theme" title="Toggle theme" aria-label="Toggle theme">${icon(theme==='dark'?'sun':'moon',18)}</button></div></header>`;
 }
 function sidebar(route){const live=!!marketStatus()?.chain;return `<aside class="sidebar"><div class="sidebar-brand" aria-label="Terminal home"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M5 20h7l4-10 5 14 3-7h4" stroke="#07191c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div><nav aria-label="Main navigation">${nav.filter(([path])=>path!=='/trades'||tradingOn(marketStatus())).map(([path,label,ic])=>`<a href="#${path}" class="nav-button ${route===path?'active':''}" aria-label="${label}" title="${label}">${icon(ic,19)}<span>${label}</span>${path==='/strategies'?setupBadge():''}</a>`).join('')}</nav><div class="sidebar-bottom"><span class="sidebar-demo" title="${live?'FYERS data':'Demo data'}">${live?'F':'D'}</span></div></aside>`}
 function fyersSetupDialog(){return `<div class="drawer-backdrop" data-action="close-fyers-setup"></div><aside class="detail-drawer fyers-setup-drawer" role="dialog" aria-modal="true" aria-label="Connect FYERS setup"><div class="drawer-head"><div><span class="eyebrow">LOCAL DATA CONNECTION</span><h2>Connect FYERS</h2><p>The collector needs your FYERS app credentials before login can begin.</p></div><button type="button" class="icon-button" data-action="close-fyers-setup" aria-label="Close FYERS setup">${icon('close',18)}</button></div><ol class="setup-steps"><li>In your FYERS developer app, set the redirect URL to <code>http://127.0.0.1:4174/api/auth/callback</code>.</li><li>Stop the running service with Ctrl+C. In the same PowerShell window, set the two variables below and start it again.</li></ol><pre class="setup-command"><code>$env:FYERS_APP_ID = '&lt;your app ID&gt;'
@@ -931,7 +934,7 @@ function ensureVisibleHistory(){
 let lastWatchlistRender=0;
 function refreshLiveUi(changedQuotes={}){
   refreshTradingLive();
-  const updated=document.querySelector('.top-asof');if(updated){const tick=marketStatus()?.lastTick;updated.textContent=`Price ${tick?new Date(tick*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—'} · Chain ${AS_OF}`}
+  if(state.healthOpen)refreshHealthUi();
   if(getRoute()==='/option-chain'){
     const expiry=state.draft['/option-chain'].expiry;
     document.querySelectorAll('[data-action="draft-contract"]').forEach(button=>{
@@ -968,22 +971,11 @@ function refreshContractQuality(section=document.querySelector('.contract-attrac
   if(section.__html!==html){section.outerHTML=html;section=document.querySelector('.contract-attractiveness')}
   if(section){section.__html=html;section.__renderedAt=Date.now()}
 }
-function refreshStatusUi(){
-  const feed=marketStatus(),mode=dataMode(),label=mode==='demo'?'Demo data':mode==='setup'?'FYERS setup':mode==='login'?'Login required':mode==='live'?'Live':mode==='stale'?'Stale':'Offline';
-  const stateBadge=document.querySelector('.status-toggle');
-  if(stateBadge){stateBadge.title=feed?.error||label;stateBadge.innerHTML=badge(label,mode==='live'?'teal':'amber')}
-  const marketBadge=document.querySelector('.top-status');
-  if(marketBadge)marketBadge.innerHTML=marketStatusBadge(feed?.market);
-  refreshActivityUi();
-  refreshBreadthUi();
-}
-function refreshActivityUi(){
-  const indicator=document.querySelector('.background-activity');if(!indicator)return;
-  const status=activityStatus(marketStatus()?.activity);
-  for(const tone of ['active','error','synced','pending'])indicator.classList.toggle(tone,tone===status.tone);
-  indicator.title=status.label;
-  indicator.setAttribute('aria-label',status.label);
-  const caption=indicator.querySelector('span');if(caption)caption.textContent=status.short;
+function refreshStatusUi(){refreshHealthUi();refreshBreadthUi()}
+function refreshActivityUi(){refreshHealthUi()}
+function refreshHealthUi(){
+  const wrap=document.querySelector('.health-wrap');if(!wrap)return;
+  const html=healthMarkup();if(wrap.__html!==html){wrap.innerHTML=html;wrap.__html=html}
 }
 async function selectTerminalExpiry(expiry,resetPair=false){
   if(!marketStatus()?.chain){if(resetPair){state.ce=ATM;state.pe=ATM;render()}return}
@@ -1013,7 +1005,7 @@ function refreshChainUi(expiries){
     if(profileCaption)profileCaption.outerHTML=spotProfileStatus();
     // The CE/PE chart headers are not rebuilt on a chain refresh: update their build-up tags in place.
     document.querySelectorAll('.chart-build-up').forEach(tag=>{const html=chartBuildUp(tag.dataset.side,state[tag.dataset.side.toLowerCase()]);if(tag.innerHTML!==html)tag.innerHTML=html});
-    const chainStamp=document.querySelector('.top-asof');if(chainStamp)refreshLiveUi();
+    if(document.querySelector('.health-wrap'))refreshLiveUi();
     redrawCandleCharts();
     return;
   }
@@ -1152,6 +1144,7 @@ root.addEventListener('click',e=>{const target=e.target.closest('[data-action]')
   if(action!=='toggle-timeframe'&&action!=='set-timeframe')state.timeframeMenu=null;
   if(!['toggle-indicators','reset-indicators'].includes(action))state.indicatorMenu=false;
   if(action==='theme'){const next=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=next;try{localStorage.setItem('terminal-theme',next)}catch{}}
+  else if(action==='health')state.healthOpen=!state.healthOpen;
   else if(action==='settings')state.settingsOpen=!state.settingsOpen;
   else if(action==='close-settings')state.settingsOpen=false;
   else if(action==='show-fyers-setup'){state.detail=null;state.fyersSetupOpen=true}
@@ -1303,7 +1296,7 @@ window.addEventListener('keydown',e=>{
 window.addEventListener('hashchange',()=>{state.timeframeMenu=null;state.indicatorMenu=false;state.expanded=null;render()});
 document.addEventListener('visibilitychange',()=>{if(getRoute()==='/news'){if(document.hidden)newsController.stop();else{newsController.start();render()}}});
 window.addEventListener('online',render);window.addEventListener('offline',render);
-window.addEventListener('keydown',e=>{if(e.key==='Escape'&&state.ticket){state.ticket=null;render()}});
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&state.ticket){state.ticket=null;render()}else if(e.key==='Escape'&&state.healthOpen){state.healthOpen=false;render()}});
 window.addEventListener('keydown',e=>{if(e.key==='Escape'&&(state.detail||state.fyersSetupOpen||state.expanded||state.statusMenu||state.timeframeMenu||state.indicatorMenu||state.settingsOpen)){state.detail=null;state.fyersSetupOpen=false;state.expanded=null;state.statusMenu=false;state.timeframeMenu=null;state.indicatorMenu=false;state.settingsOpen=false;render()}});
 window.addEventListener('resize',()=>{const narrow=window.innerWidth<1500;if(narrow!==state.previousNarrow){state.previousNarrow=narrow;render()}});
 const breadthAgeTimer=setInterval(refreshBreadthUi,60_000);breadthAgeTimer.unref?.();

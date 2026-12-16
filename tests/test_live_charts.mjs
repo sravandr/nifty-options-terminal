@@ -304,8 +304,7 @@ test('returning to Terminal renders with only one live spot candle', async () =>
   globalThis.fetch = async () => { throw new Error('No network in UI test'); };
   await import('../dist/app.js');
   assert.match(root.innerHTML, /Gamma exposure/);
-  assert.match(root.innerHTML, /background-activity active/);
-  assert.ok(root.innerHTML.indexOf('background-activity active') < root.innerHTML.indexOf('Market closed'));
+  assert.match(root.innerHTML, /class="health-pill neutral syncing"[^>]*><i><\/i><span>Closed<\/span>/);
   const detailRatio = root.innerHTML.match(/NET-TO-GROSS RATIO<\/span><b[^>]*>([^<]+)<\/b>/)?.[1];
   const detailNet = root.innerHTML.match(/MODELED NET GEX<\/span><b[^>]*>([^<]+)<\/b>/)?.[1];
   assert.ok(detailRatio && detailNet);
@@ -333,7 +332,7 @@ test('returning to Terminal renders with only one live spot candle', async () =>
   assert.match(root.innerHTML, /grid-template-columns:65fr 6px 35fr/);
 });
 
-test('background activity messages start and stop the top-bar indicator', async () => {
+test('status and activity messages update the top-bar health pill', async () => {
   const expiry = EXPIRIES[0], chain = {
     expiry, atm: ATM, spot: 25000, observedAt: 1000000, rows: demoMarket.optionChain(expiry),
     gex: demoMarket.gexSnapshot(expiry), analytics: { atmIv: 12, nearCeOiChange: 0, nearPeOiChange: 0, skew: 0, pcr: 1, coverage: 'test' },
@@ -341,12 +340,9 @@ test('background activity messages start and stop the top-bar indicator', async 
   const feed = { mode: 'stale', market: 'closed', activity: { history: true, chain: false },
     expiry, expiries: [expiry], chain, chains: { [expiry]: chain }, quotes: {}, trends: {} };
   const root = { innerHTML: '', addEventListener() {} };
-  const caption = { textContent: '' };
-  const indicator = { classList: { tones: {}, toggle(name, active) { this.tones[name] = active; } },
-    setAttribute(name, value) { this[name] = value; }, querySelector: () => caption };
-  const marketBadge = { innerHTML: '' };
+  const wrap = { innerHTML: '' };
   globalThis.document = { documentElement: { dataset: { theme: 'dark' } }, getElementById: () => root,
-    querySelectorAll: () => [], querySelector: selector => selector === '.background-activity' ? indicator : selector === '.top-status' ? marketBadge : null,
+    querySelectorAll: () => [], querySelector: selector => selector === '.health-wrap' ? wrap : null,
     addEventListener() {} };
   globalThis.window = { innerWidth: 1920, addEventListener() {} };
   globalThis.location = { hash: '#/gex', protocol: 'http:', host: '127.0.0.1:4174' };
@@ -356,19 +352,19 @@ test('background activity messages start and stop the top-bar indicator', async 
   globalThis.WebSocket = class { constructor() { socket = this; this.readyState = 1; } };
   await import('../dist/app.js?activity-test');
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(root.innerHTML, /background-activity active/);
-  assert.match(root.innerHTML, /class="badge neutral"><i><\/i>Market closed/);
+  assert.match(root.innerHTML, /<div class="health-wrap"><button type="button" class="health-pill neutral syncing"[^>]*><i><\/i><span>Closed</);
+  assert.doesNotMatch(root.innerHTML.match(/<header.*<\/header>/s)[0], /background-activity|top-status|>Market closed<|>Online</);
   socket.onmessage({ data: JSON.stringify({ type: 'status', mode: 'live', market: 'open', error: '', lastTick: 1000000 }) });
-  assert.match(marketBadge.innerHTML, /class="badge teal"><i><\/i>Market open/);
-  socket.onmessage({ data: JSON.stringify({ type: 'status', mode: 'stale', market: 'closed', error: '', lastTick: 1000000 }) });
-  assert.match(marketBadge.innerHTML, /class="badge neutral"><i><\/i>Market closed/);
+  assert.match(wrap.innerHTML, /class="health-pill green syncing"[^>]*title="Live; refreshing in the background: click for details"><i><\/i><span>Live</);
+  socket.onmessage({ data: JSON.stringify({ type: 'status', mode: 'stale', market: 'open', error: '', lastTick: 1000000 }) });
+  assert.match(wrap.innerHTML, /class="health-pill amber"[^>]*><i><\/i><span>Stale</);
+  socket.onmessage({ data: JSON.stringify({ type: 'status', mode: 'live', market: 'open', error: '', lastTick: 1000000 }) });
   socket.onmessage({ data: JSON.stringify({ type: 'activity', activity: { history: false, chain: false, historySyncedAt: Math.floor(Date.now()/1000) } }) });
-  assert.equal(indicator.classList.tones.active, false);
-  assert.equal(indicator.classList.tones.synced, true);
-  assert.equal(caption.textContent, 'Synced');
-  socket.onmessage({ data: JSON.stringify({ type: 'activity', activity: { history: false, chain: true } }) });
-  assert.equal(indicator.classList.tones.active, true);
-  assert.equal(indicator['aria-label'], 'Refreshing option chain');
+  assert.match(wrap.innerHTML, /class="health-pill green"[^>]*title="Everything is up to date/);
+  socket.onmessage({ data: JSON.stringify({ type: 'activity', activity: { history: false, chain: false, historyError: 'timeout' } }) });
+  assert.match(wrap.innerHTML, /class="health-pill amber"[^>]*title="History sync issue: timeout[^>]*><i><\/i><span>Sync issue</);
+  socket.onmessage({ data: JSON.stringify({ type: 'status', mode: 'offline', market: 'open', error: 'socket closed', lastTick: 1000000 }) });
+  assert.match(wrap.innerHTML, /class="health-pill red"[^>]*><i><\/i><span>Offline</);
 });
 
 test('GEX header pills compare distinct chain snapshots even when the page was elsewhere', async () => {

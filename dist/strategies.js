@@ -69,14 +69,16 @@ function check(item) {
   return `<li class="${item.ok === true ? 'ok' : item.ok === false ? 'fail' : 'unknown'}"><b>${mark}</b><span>${esc(item.label)}</span><small>${esc(item.detail)}</small></li>`;
 }
 
-function suggestion(setup, suggest) {
+function suggestion(setup, suggest, tradeButton) {
   if (!setup.side || !['ready', 'watch', 'forming'].includes(setup.state) || !suggest) return '';
   const pick = suggest(setup.side);
   if (!pick) return '';
-  return `<div class="setup-pick" title="${esc(pick.why)}"><span>Contract</span><b>${setup.side} ${num(pick.strike)}</b><em>${esc(pick.tag)}</em><span>LTP ₹${num(pick.ltp, 2)}</span><strong class="${pick.score >= 3.5 ? 'positive' : pick.score < 2.5 ? 'negative' : ''}">Quality ${finite(pick.score) ? pick.score.toFixed(2) : '—'}</strong><span>15m resp ${pick.response ?? '—'}/5</span></div>`;
+  // "Trade this" appears only on a Ready setup while trading (Paper or Live) is on.
+  const trade = setup.state === 'ready' && tradeButton ? tradeButton(setup, pick) : '';
+  return `<div class="setup-pick" title="${esc(pick.why)}"><span>Contract</span><b>${setup.side} ${num(pick.strike)}</b><em>${esc(pick.tag)}</em><span>LTP ₹${num(pick.ltp, 2)}</span><strong class="${pick.score >= 3.5 ? 'positive' : pick.score < 2.5 ? 'negative' : ''}">Quality ${finite(pick.score) ? pick.score.toFixed(2) : '—'}</strong><span>15m resp ${pick.response ?? '—'}/5</span>${trade}</div>`;
 }
 
-export function renderSetupCard(setup, {suggest, roomNeeded, bars, spot} = {}) {
+export function renderSetupCard(setup, {suggest, roomNeeded, bars, spot, tradeButton} = {}) {
   const [label, cls] = STATE[setup.state] || STATE.off;
   const side = setup.side ? `<span class="setup-side ${setup.side === 'CE' ? 'ce' : 'pe'}">${setup.side}</span>` : '';
   const facts = [
@@ -85,7 +87,7 @@ export function renderSetupCard(setup, {suggest, roomNeeded, bars, spot} = {}) {
     finite(setup.invalidation) ? `Invalid beyond <b>${num(setup.invalidation, 1)}</b>` : '',
     finite(setup.at) ? `Bar <b>${clock(setup.at)}</b>` : '',
   ].filter(Boolean).join(' · ');
-  return `<article class="panel setup-card state-${cls}" data-setup="${esc(setup.key)}"><header><div><h3>${esc(setup.name)}</h3><p>${esc(setup.summary || '')}</p></div><div class="setup-status">${side}<span class="setup-state ${cls}">${label}</span></div></header>${facts ? `<div class="setup-facts">${facts}</div>` : ''}${['ready', 'watch', 'forming'].includes(setup.state) ? setupChart(setup, bars, {spot}) : ''}${setup.checks?.length ? `<ul class="setup-checks">${setup.checks.map(check).join('')}</ul>` : ''}${suggestion(setup, suggest)}<p class="setup-guide">${esc(SETUP_GUIDE[setup.key] || '')}</p></article>`;
+  return `<article class="panel setup-card state-${cls}" data-setup="${esc(setup.key)}"><header><div><h3>${esc(setup.name)}</h3><p>${esc(setup.summary || '')}</p></div><div class="setup-status">${side}<span class="setup-state ${cls}">${label}</span></div></header>${facts ? `<div class="setup-facts">${facts}</div>` : ''}${['ready', 'watch', 'forming'].includes(setup.state) ? setupChart(setup, bars, {spot}) : ''}${setup.checks?.length ? `<ul class="setup-checks">${setup.checks.map(check).join('')}</ul>` : ''}${suggestion(setup, suggest, tradeButton)}<p class="setup-guide">${esc(SETUP_GUIDE[setup.key] || '')}</p></article>`;
 }
 
 export function renderSetupGrid(snapshot, helpers = {}) {

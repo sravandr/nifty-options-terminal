@@ -17,14 +17,16 @@ import { chartIndicatorSettings, setChartIndicatorSettings, activeIndicatorCount
 import { defaultIndicatorSettings } from './indicators.js';
 import { PROFILE_COMPARISONS, spotProfileSettings, setSpotProfileSettings, spotProfileSnapshot } from './oi-profile.js';
 import { createNewsController, renderNewsPage } from './news.js';
+import { tradingOf, tradingOn, tradeStrip, tradeButtons, newTicket, renewTicketId, renderTicket, renderTicketPreview, ticketPreview, ticketRequest, ticketPrice, renderTradesPage, livePositions, dayPnl, TRADE_TABS } from './trading.js';
 
 const icons={
   terminal:'<path d="M3 3v18h18"/><path d="m6 15 4-4 3 2 5-7"/>',chain:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16m6-16v16"/>',gex:'<path d="M3 20V4h18"/><path d="M6 15h3v-5H6zM11 17h3V7h-3zM16 13h3V5h-3z"/>',analytics:'<path d="M4 20V9m6 11V4m6 16v-8m4 8V7"/>',strategies:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',news:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h6M7 12h4M7 16h4m4-8h3v8h-3z"/>',watchlist:'<path d="M5 4h14v16l-7-4-7 4z"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',moon:'<path d="M20 15.4A8 8 0 0 1 8.6 4 8 8 0 1 0 20 15.4z"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',cross:'<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',close:'<path d="M18 6 6 18M6 6l12 12"/>',expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',pin:'<path d="M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7"/>',chevron:'<path d="m6 9 6 6 6-6"/>',left:'<path d="m15 18-6-6 6-6"/>',right:'<path d="m9 18 6-6-6-6"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
 };
+icons.trades='<path d="M4 17l5-5 4 4 7-8"/><path d="M14 8h6v6"/>';
 icons.profile='<path d="M4 4v16"/><path d="M7 6h5M7 9h9M7 12h13M7 15h8M7 18h4"/>';
 icons.settings='<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--surface-low)"/><circle cx="15" cy="17" r="2" fill="var(--surface-low)"/>';
 const icon=(name,size=18)=>`<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
-const nav=[['/','Terminal','terminal'],['/option-chain','Option Chain','chain'],['/gex','GEX','gex'],['/analytics','Analytics','analytics'],['/market-profile','Market Profile','profile'],['/strategies','Strategies','strategies'],['/news','News','news'],['/watchlist','Watchlist','watchlist']];
+const nav=[['/','Terminal','terminal'],['/option-chain','Option Chain','chain'],['/gex','GEX','gex'],['/analytics','Analytics','analytics'],['/market-profile','Market Profile','profile'],['/strategies','Strategies','strategies'],['/news','News','news'],['/watchlist','Watchlist','watchlist'],['/trades','Trades','trades']];
 const state={expiry:EXPIRIES[0],ce:ATM,pe:ATM,timeframes:{future:'5m',spot:'5m',vix:'5m',ce:'5m',pe:'5m'},timeframeMenu:null,indicatorMenu:false,indicatorDraft:null,gexOverlay:false,scalperMode:false,chartsOnly:false,settingsOpen:false,chartColumns:[36,36,28],scalperColumns:[33,34,33],spotRows:[72,28],optionRows:[50,50],layoutRows:[62,38],chainTab:'chain',insightTab:'quick',oiStrikeMode:'oi',oiChangeBase:'open',detail:null,fyersSetupOpen:false,pinned:[],draft:{'/option-chain':{expiry:EXPIRIES[0],ce:ATM,pe:ATM},'/gex':{expiry:EXPIRIES[0],scope:'single'},'/analytics':{expiry:EXPIRIES[0]}},chainRange:41,status:'demo',statusMenu:false,expanded:null,split:[52,24,24],splitNarrow:[65,35],previousNarrow:window.innerWidth<1500};
 const root=document.getElementById('app');
 // Layout, chart and comparison choices persist per browser (storage may be blocked).
@@ -69,7 +71,7 @@ function showToast(title,body,{kind='level',className='',duration=9000,href=null
   if(kind==='level')stack.querySelectorAll?.('.level-toast[data-kind="level"]').forEach(item=>item.remove());
   const toast=document.createElement('div');toast.className=`level-toast ${className}`;toast.dataset.kind=kind;toast.setAttribute('role','status');
   toast.innerHTML=`<strong>${escapeHtml(title)}</strong><span>${escapeHtml(body)}</span>`;
-  if(href){toast.classList.add('clickable');toast.title='Open Strategies';toast.addEventListener?.('click',()=>{location.hash=href;toast.remove()})}
+  if(href){toast.classList.add('clickable');toast.title=href==='#/trades'?'Open Trades':'Open Strategies';toast.addEventListener?.('click',()=>{location.hash=href;toast.remove()})}
   stack.appendChild(toast);setTimeout(()=>toast.remove(),duration);
   try{if(document.hidden&&typeof Notification!=='undefined'&&Notification.permission==='granted')new Notification(title,{body,tag:`${kind}|${title}`})}catch{}
 }
@@ -156,14 +158,15 @@ function header(){
   const feed=marketStatus(),mode=dataMode(),priceTime=feed?.lastTick?new Date(feed.lastTick*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
   const statusLabel=mode==='demo'?'Demo data':mode==='setup'?'FYERS setup':mode==='login'?'Login required':mode==='live'?'Live':mode==='stale'?'Stale':'Offline';
   const connectAction=mode==='setup'?'<button type="button" class="small-button" data-action="show-fyers-setup">Connect FYERS</button>':mode==='login'?'<a class="small-button" href="/api/auth/start">Connect FYERS</a>':'';
-  return `<header class="topbar"><div class="top-left"><span class="brand-word">Terminal</span><span class="header-rule"></span><span class="underlying-name">NIFTY 50</span><label class="header-expiry"><span class="sr-only">Terminal expiry</span><select data-action="terminal-expiry">${opt(state.expiry)}</select>${icon('chevron',13)}</label></div><div class="top-right"><div class="top-status-group">${activityIndicator(feed?.activity)}<span class="top-status">${marketStatusBadge(feed?.market)}</span><span class="top-status">${badge(navigator.onLine?'Online':'Offline',navigator.onLine?'teal':'neutral')}</span>${connectAction}<span class="status-toggle" title="${feed?.error||statusLabel}">${badge(statusLabel,mode==='live'?'teal':'amber')}</span></div><span class="top-asof">Price ${priceTime} · Chain ${mode==='demo'?'demo':AS_OF}</span><button type="button" class="top-icon-button" data-action="settings" title="Chart settings" aria-label="Chart settings" aria-expanded="${state.settingsOpen}">${icon('settings',18)}</button><button type="button" class="top-icon-button" data-action="theme" title="Toggle theme" aria-label="Toggle theme">${icon(theme==='dark'?'sun':'moon',18)}</button></div></header>`;
+  const strip=tradeStrip(tradingOf(feed),feed?.quotes);
+  return `<header class="topbar"><div class="top-left"><span class="brand-word">Terminal</span><span class="header-rule"></span><span class="underlying-name">NIFTY 50</span><label class="header-expiry"><span class="sr-only">Terminal expiry</span><select data-action="terminal-expiry">${opt(state.expiry)}</select>${icon('chevron',13)}</label></div><div class="top-right">${strip}<div class="top-status-group">${activityIndicator(feed?.activity)}<span class="top-status">${marketStatusBadge(feed?.market)}</span><span class="top-status">${badge(navigator.onLine?'Online':'Offline',navigator.onLine?'teal':'neutral')}</span>${connectAction}<span class="status-toggle" title="${feed?.error||statusLabel}">${badge(statusLabel,mode==='live'?'teal':'amber')}</span></div><span class="top-asof">Price ${priceTime} · Chain ${mode==='demo'?'demo':AS_OF}</span><button type="button" class="top-icon-button" data-action="settings" title="Chart settings" aria-label="Chart settings" aria-expanded="${state.settingsOpen}">${icon('settings',18)}</button><button type="button" class="top-icon-button" data-action="theme" title="Toggle theme" aria-label="Toggle theme">${icon(theme==='dark'?'sun':'moon',18)}</button></div></header>`;
 }
-function sidebar(route){const live=!!marketStatus()?.chain;return `<aside class="sidebar"><div class="sidebar-brand" aria-label="Terminal home"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M5 20h7l4-10 5 14 3-7h4" stroke="#07191c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div><nav aria-label="Main navigation">${nav.map(([path,label,ic])=>`<a href="#${path}" class="nav-button ${route===path?'active':''}" aria-label="${label}" title="${label}">${icon(ic,19)}<span>${label}</span>${path==='/strategies'?setupBadge():''}</a>`).join('')}</nav><div class="sidebar-bottom"><span class="sidebar-demo" title="${live?'FYERS data':'Demo data'}">${live?'F':'D'}</span></div></aside>`}
+function sidebar(route){const live=!!marketStatus()?.chain;return `<aside class="sidebar"><div class="sidebar-brand" aria-label="Terminal home"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M5 20h7l4-10 5 14 3-7h4" stroke="#07191c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div><nav aria-label="Main navigation">${nav.filter(([path])=>path!=='/trades'||tradingOn(marketStatus())).map(([path,label,ic])=>`<a href="#${path}" class="nav-button ${route===path?'active':''}" aria-label="${label}" title="${label}">${icon(ic,19)}<span>${label}</span>${path==='/strategies'?setupBadge():''}</a>`).join('')}</nav><div class="sidebar-bottom"><span class="sidebar-demo" title="${live?'FYERS data':'Demo data'}">${live?'F':'D'}</span></div></aside>`}
 function fyersSetupDialog(){return `<div class="drawer-backdrop" data-action="close-fyers-setup"></div><aside class="detail-drawer fyers-setup-drawer" role="dialog" aria-modal="true" aria-label="Connect FYERS setup"><div class="drawer-head"><div><span class="eyebrow">LOCAL DATA CONNECTION</span><h2>Connect FYERS</h2><p>The collector needs your FYERS app credentials before login can begin.</p></div><button type="button" class="icon-button" data-action="close-fyers-setup" aria-label="Close FYERS setup">${icon('close',18)}</button></div><ol class="setup-steps"><li>In your FYERS developer app, set the redirect URL to <code>http://127.0.0.1:4174/api/auth/callback</code>.</li><li>Stop the running service with Ctrl+C. In the same PowerShell window, set the two variables below and start it again.</li></ol><pre class="setup-command"><code>$env:FYERS_APP_ID = '&lt;your app ID&gt;'
 $env:FYERS_SECRET_ID = '&lt;your secret ID&gt;'
 python server/service.py</code></pre><p class="drawer-note">Reload this page after restarting. The Connect FYERS button will then open FYERS login. Keep your app secret in the local terminal; do not paste it into this page.</p></aside>`}
 function chartSettingsDialog(){return `<div class="settings-backdrop" data-action="close-settings"></div><section class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="chart-settings-title"><div class="settings-dialog-head"><div><span class="eyebrow">CHART PREFERENCES</span><h2 id="chart-settings-title">Chart settings</h2></div><button type="button" class="icon-button" data-action="close-settings" aria-label="Close chart settings">${icon('close',18)}</button></div><label class="settings-row"><input type="checkbox" data-action="chart-grid" ${chartGridEnabled()?'checked':''}><span><strong>Show chart grid</strong><small>Standard price and time grid only. 5-minute and hourly guides stay visible.</small></span></label><label class="settings-row"><input type="checkbox" data-action="volume" ${chartVolumeEnabled()?'checked':''}><span><strong>Show volume</strong><small>Volume bars at the foot of the Futures, CE and PE charts, and V in the crosshair readout. Live minutes use FYERS' cumulative day volume. Spot and VIX have no traded volume.</small></span></label><label class="settings-row"><input type="checkbox" data-action="level-alerts" ${levelAlerts?'checked':''}><span><strong>GEX level alerts</strong><small>Notify when NIFTY spot crosses the selected expiry's call wall, put wall or flip during market hours (at most once per level every 5 minutes), and on expiry day when it reaches an edge of the 09:45 expected move (once per edge).</small></span></label><label class="settings-row"><input type="checkbox" data-action="shift-alerts" ${shiftAlerts?'checked':''}><span><strong>GEX level shift alerts</strong><small>Notify when the selected expiry's call or put wall moves to a new strike, or the flip moves 0.3% or more, and the new level holds for 15 minutes of chain snapshots. Skipped while IV coverage is under 98%.</small></span></label><label class="settings-row"><input type="checkbox" data-action="setup-alerts" ${setupAlerts?'checked':''}><span><strong>Setup alerts</strong><small>Notify when a Strategies setup turns Ready on the live feed, with the side, room and suggested contract (at most once per setup and side every 20 minutes). Click the notice to open Strategies.</small></span></label><label class="settings-row profile-strike-setting"><span><strong>Spot profile strike levels</strong><small>Total nearest strikes around the current NIFTY spot price (1–50).</small></span><input type="number" min="1" max="50" step="1" value="${spotProfileSettings().strikeCount}" data-action="profile-strike-count" aria-label="Spot profile strike levels"></label><label class="settings-row"><input type="checkbox" data-action="profile-poc-path" ${profilePrefs.pocPath?'checked':''}><span><strong>Market profile: developing POC</strong><small>Colour the letter of each half hour at the row that was the POC after it.</small></span></label><label class="settings-row profile-strike-setting"><span><strong>Market profile row size</strong><small>Points per price row on the Market Profile page.</small></span><select data-action="profile-row" aria-label="Market profile row size">${PROFILE_ROWS.map(value=>`<option value="${value}" ${value===profilePrefs.row?'selected':''}>${value} pts</option>`).join('')}</select></label><label class="settings-row profile-strike-setting"><span><strong>Market profile sessions</strong><small>Sessions drawn side by side (levels always look back 20 sessions).</small></span><select data-action="profile-days" aria-label="Market profile sessions">${PROFILE_DAYS.map(value=>`<option value="${value}" ${value===profilePrefs.days?'selected':''}>${value} sessions</option>`).join('')}</select></label></section>`}
-function shell(route,body){return `${sidebar(route)}<div class="main-shell">${header()}<main class="main-content">${body}</main></div>${state.detail?detailDrawer():''}${state.fyersSetupOpen?fyersSetupDialog():''}${state.indicatorMenu?indicatorSettingsDialog(state.indicatorMenu,state.indicatorDraft):''}${state.settingsOpen?chartSettingsDialog():''}`}
+function shell(route,body){return `${sidebar(route)}<div class="main-shell">${header()}<main class="main-content">${body}</main></div>${state.detail?detailDrawer():''}${state.fyersSetupOpen?fyersSetupDialog():''}${state.indicatorMenu?indicatorSettingsDialog(state.indicatorMenu,state.indicatorDraft):''}${state.settingsOpen?chartSettingsDialog():''}${state.ticket?ticketDrawer():''}`}
 
 // Session change vs the previous close from the FYERS quote. Loaded chart history spans weeks,
 // so its first candle is not a valid base. Demo data keeps the fixture's own first open.
@@ -206,7 +209,7 @@ function chartPanel(id,kind,label,subtitle,side='',strike='',compact=false){
   const gexOverlay=id==='spot'&&state.gexOverlay;
   const loaded=hasLiveCandles(kind,state.expiry,side||'CE',Number(strike)||ATM);
   const source=!marketStatus()?.chain?'DEMO':loaded?liveHistoryComplete(kind,state.expiry,side||'CE',Number(strike)||ATM)?'FYERS':'FYERS · PARTIAL HISTORY':'FYERS · LOADING HISTORY';
-  return `<section class="chart-panel ${compact?'chart-compact':''} ${kind==='option'?'option-chart':''} ${state.expanded===id?'chart-expanded':''}" aria-label="${label} chart"><div class="chart-heading"><div class="chart-title">${title}<span>${subtitle}</span></div><div class="chart-price"><strong>${Number.isFinite(headerPrice)?fmt(headerPrice):'—'}</strong><span class="${pct===null?'':pct>=0?'positive':'negative'}">${pct===null?'':`${pct>=0?'+':''}${pct.toFixed(2)}%`}</span></div>${id==='spot'?`<button type="button" class="gex-overlay-toggle ${gexOverlay?'active':''}" data-action="toggle-gex-overlay" aria-pressed="${gexOverlay}" title="Show call wall, put wall and gamma flip on NIFTY Spot">GEX</button>`:''}${kind==='option'?`<button type="button" class="chart-icon" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${state.expiry}" aria-label="Details for ${label}" title="Contract details">${icon('info',14)}</button>`:''}<button type="button" class="chart-icon" data-action="expand-chart" data-id="${id}" aria-label="${state.expanded===id?'Restore':'Expand'} ${label} chart" title="${state.expanded===id?'Restore':'Expand'} chart">${icon('expand',14)}</button></div>${timeframeWidget}<div class="chart-study-legend" hidden aria-label="Active indicator values"></div><canvas class="candle-canvas" data-chart-id="${id}" data-kind="${kind}" data-expiry="${state.expiry}" data-side="${side}" data-strike="${strike}" data-timeframe="${timeframe}" data-gex-overlay="${gexOverlay}" aria-label="${label} ${timeframe} candlestick chart"></canvas><button type="button" class="chart-jump-latest" data-action="jump-latest" data-id="${id}" aria-label="Jump to latest ${label} candle" title="Jump to latest candle" hidden>»</button><span class="chart-watermark">${source} · ${timeframe.toUpperCase()}${loaded?` · ${points.length} candles`:''}</span></section>`;
+  return `<section class="chart-panel ${compact?'chart-compact':''} ${kind==='option'?'option-chart':''} ${state.expanded===id?'chart-expanded':''}" aria-label="${label} chart"><div class="chart-heading"><div class="chart-title">${title}<span>${subtitle}</span></div><div class="chart-price"><strong>${Number.isFinite(headerPrice)?fmt(headerPrice):'—'}</strong><span class="${pct===null?'':pct>=0?'positive':'negative'}">${pct===null?'':`${pct>=0?'+':''}${pct.toFixed(2)}%`}</span></div>${id==='spot'?`<button type="button" class="gex-overlay-toggle ${gexOverlay?'active':''}" data-action="toggle-gex-overlay" aria-pressed="${gexOverlay}" title="Show call wall, put wall and gamma flip on NIFTY Spot">GEX</button>`:''}${kind==='option'&&tradingOn(marketStatus())?chartTradeButton(side,value):''}${kind==='option'?`<button type="button" class="chart-icon" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${state.expiry}" aria-label="Details for ${label}" title="Contract details">${icon('info',14)}</button>`:''}<button type="button" class="chart-icon" data-action="expand-chart" data-id="${id}" aria-label="${state.expanded===id?'Restore':'Expand'} ${label} chart" title="${state.expanded===id?'Restore':'Expand'} chart">${icon('expand',14)}</button></div>${timeframeWidget}<div class="chart-study-legend" hidden aria-label="Active indicator values"></div><canvas class="candle-canvas" data-chart-id="${id}" data-kind="${kind}" data-expiry="${state.expiry}" data-side="${side}" data-strike="${strike}" data-timeframe="${timeframe}" data-gex-overlay="${gexOverlay}" aria-label="${label} ${timeframe} candlestick chart"></canvas><button type="button" class="chart-jump-latest" data-action="jump-latest" data-id="${id}" aria-label="Jump to latest ${label} candle" title="Jump to latest candle" hidden>»</button><span class="chart-watermark">${source} · ${timeframe.toUpperCase()}${loaded?` · ${points.length} candles`:''}</span></section>`;
 }
 // LB / SB / SC / LU for the CE or PE chart's strike, from the latest chain snapshot (same rule as the option chain).
 function chartBuildUp(side,strike){return buildUpTag(optionQuote(side,Number(strike),state.expiry),{values:true})}
@@ -307,9 +310,10 @@ function detailedChain(){
   const metrics=analysisSnapshot(draft.expiry);
   const head=pageHeader('DETAILED CONTRACT VIEW','Option chain','Strike-by-strike NIFTY quotes, positioning and implied volatility.',`<label class="field-select">RANGE <select data-action="chain-range">${[11,21,41,'full'].map(n=>`<option value="${n}" ${count===n?'selected':''}>${n==='full'?'Full':n+' strikes'}</option>`).join('')}</select></label><label class="field-select">EXPIRY <select data-action="draft-expiry" data-page="/option-chain">${opt(draft.expiry)}</select>${icon('chevron',14)}</label><button type="button" class="primary-button" data-action="apply-chain">Use on Terminal ${arrow}</button>`);
   const summary=`<div class="summary-strip"><div><span>UNDERLYING</span><b>${fmt(SPOT)}</b><small>NIFTY 50 · ${marketStatus()?.chain?'FYERS':'DEMO'}</small></div><div><span>SELECTED CE</span><b>${fmt(draft.ce,0)}</b><small>₹${fmt(optionQuote('CE',draft.ce,draft.expiry).ltp)} LTP</small></div><div><span>SELECTED PE</span><b>${fmt(draft.pe,0)}</b><small>₹${fmt(optionQuote('PE',draft.pe,draft.expiry).ltp)} LTP</small></div><div><span>OI PCR</span><b>${metrics[3].value}</b><small>Selected expiry · ${chainSource(draft.expiry)}</small></div><div><span>ATM IV</span><b>${metrics[0].value}</b><small>${marketStatus()?.chains?.[draft.expiry]?'FYERS chain':marketStatus()?.chain?'Waiting for chain':'Illustrative'}</small></div></div>`;
+  const trading=tradingOn(marketStatus());
   const maxOi=Math.max(0,...rows.flatMap(r=>[r.ce.oi,r.pe.oi]).filter(Number.isFinite)),heat=q=>(scaleShare(q.oi,maxOi)*.23).toFixed(3);
-  const sideCells=(q,selected)=>`<td class="heat-cell ${selected?'cell-selected':''}" style="--heat:${heat(q)}"><button type="button" data-action="draft-contract" data-side="${q.side}" data-strike="${q.strike}" class="${staleQuote(q)?'stale-quote':''}" ${staleQuote(q)?`title="${staleQuote(q)}"`:''}>${fmt(q.ltp)}</button></td><td>${fmt(q.bid)}</td><td>${fmt(q.ask)}</td><td class="heat-cell" style="--heat:${heat(q)}">${short(q.oi)}</td><td class="${q.oiChange>=0?'positive':'negative'}">${short(q.oiChange)}${buildUpTag(q)}</td><td>${short(q.volume)}</td><td>${q.iv}%</td><td><button type="button" class="row-detail" data-action="show-detail" data-side="${q.side}" data-strike="${q.strike}" data-expiry="${draft.expiry}" aria-label="Details for ${q.strike} ${q.side}">${icon('info',14)}</button></td>`;
-  return `<div class="detail-page chain-detail-page">${head}${summary}<section class="panel detail-table-panel"><div class="detail-panel-head"><div><h2>Full option chain</h2><p>OI intensity is shaded; select a quote, then apply it to the Terminal. Dimmed LTPs are stale (no trades today, or last trade outside the current bid/ask). ΔOI tags: LB long build-up, SB short build-up, SC short covering, LU long unwinding (premium and OI versus the previous close, from the chain snapshot).</p></div><span class="demo-pill">${rows.length} STRIKES · ${chainSource(draft.expiry).toUpperCase()}</span></div><div class="full-chain-scroll"><table class="full-chain-table"><thead><tr><th colspan="8" class="ce-heading">CALLS · CE</th><th class="strike-heading">STRIKE</th><th colspan="8" class="pe-heading">PUTS · PE</th></tr><tr><th>LTP</th><th>BID</th><th>ASK</th><th>OI</th><th>ΔOI</th><th>VOL</th><th>IV</th><th></th><th></th><th>LTP</th><th>BID</th><th>ASK</th><th>OI</th><th>ΔOI</th><th>VOL</th><th>IV</th><th></th></tr></thead><tbody>${rows.map(r=>`<tr class="${r.strike===draftAtm?'atm-row':''}">${sideCells(r.ce,draft.ce===r.strike)}<td class="strike-cell">${fmt(r.strike,0)} ${r.strike===draftAtm?'<em>ATM</em>':''}</td>${sideCells(r.pe,draft.pe===r.strike)}</tr>`).join('')}</tbody></table></div></section></div>`;
+  const sideCells=(q,selected)=>`<td class="heat-cell ${selected?'cell-selected':''}" style="--heat:${heat(q)}"><button type="button" data-action="draft-contract" data-side="${q.side}" data-strike="${q.strike}" class="${staleQuote(q)?'stale-quote':''}" ${staleQuote(q)?`title="${staleQuote(q)}"`:''}>${fmt(q.ltp)}</button></td><td>${fmt(q.bid)}</td><td>${fmt(q.ask)}</td><td class="heat-cell" style="--heat:${heat(q)}">${short(q.oi)}</td><td class="${q.oiChange>=0?'positive':'negative'}">${short(q.oiChange)}${buildUpTag(q)}</td><td>${short(q.volume)}</td><td>${q.iv}%</td><td><button type="button" class="row-detail" data-action="show-detail" data-side="${q.side}" data-strike="${q.strike}" data-expiry="${draft.expiry}" aria-label="Details for ${q.strike} ${q.side}">${icon('info',14)}</button></td>${trading?`<td class="trade-cell">${tradeButtons(q.symbol,`NIFTY ${fmt(q.strike,0)} ${q.side} · ${draft.expiry}`)}</td>`:''}`;
+  return `<div class="detail-page chain-detail-page">${head}${summary}<section class="panel detail-table-panel"><div class="detail-panel-head"><div><h2>Full option chain</h2><p>OI intensity is shaded; select a quote, then apply it to the Terminal. Dimmed LTPs are stale (no trades today, or last trade outside the current bid/ask). ΔOI tags: LB long build-up, SB short build-up, SC short covering, LU long unwinding (premium and OI versus the previous close, from the chain snapshot).</p></div><span class="demo-pill">${rows.length} STRIKES · ${chainSource(draft.expiry).toUpperCase()}</span></div><div class="full-chain-scroll"><table class="full-chain-table"><thead><tr><th colspan="${trading?9:8}" class="ce-heading">CALLS · CE</th><th class="strike-heading">STRIKE</th><th colspan="${trading?9:8}" class="pe-heading">PUTS · PE</th></tr><tr><th>LTP</th><th>BID</th><th>ASK</th><th>OI</th><th>ΔOI</th><th>VOL</th><th>IV</th><th></th>${trading?'<th></th>':''}<th></th><th>LTP</th><th>BID</th><th>ASK</th><th>OI</th><th>ΔOI</th><th>VOL</th><th>IV</th><th></th>${trading?'<th></th>':''}</tr></thead><tbody>${rows.map(r=>`<tr class="${r.strike===draftAtm?'atm-row':''}">${sideCells(r.ce,draft.ce===r.strike)}<td class="strike-cell">${fmt(r.strike,0)} ${r.strike===draftAtm?'<em>ATM</em>':''}</td>${sideCells(r.pe,draft.pe===r.strike)}</tr>`).join('')}</tbody></table></div></section></div>`;
 }
 
 function combinedGexSnapshots(snapshots,reference){
@@ -568,7 +572,9 @@ function suggestContract(side,spotBars){
 }
 function setupHelpers(){
   let spotBars=null;
+  const expiry=marketStatus()?.expiry||state.expiry;
   return {suggest:side=>suggestContract(side,spotBars??=candles('spot',marketStatus()?.expiry||state.expiry,'CE',ATM,'1m')),
+    tradeButton:tradingOn(marketStatus())?(setup,pick)=>{const q=optionQuote(setup.side,pick.strike,expiry);return q?.symbol?`<button type="button" class="small-button trade-this" data-action="open-ticket" data-side="BUY" data-symbol="${escapeHtml(q.symbol)}" data-label="${escapeHtml(`NIFTY ${fmt(pick.strike,0)} ${setup.side} · ${expiry}`)}" data-source="${escapeHtml(setup.key)}" title="Open the order ticket for the suggested contract">Trade this</button>`:''}:null,
     bars:()=>candles('spot',marketStatus()?.expiry||state.expiry,'CE',ATM,'5m'),
     ltp:draft=>{const strike=Number(draft.strike);return strike?optionQuote(draft.side,strike,draft.expiry||state.expiry).ltp:null}};
 }
@@ -637,12 +643,170 @@ function watchIndexRows(){
     return `<div class="watch-row"><strong>${escapeHtml(row.name)}<small>Index · FYERS quotes · ${clock}</small></strong><span>${Number.isFinite(row.ltp)?fmt(row.ltp):'—'}</span><b class="${tone}">${move}</b></div>`;
   }).join('');
 }
+// Trading (Paper / Live) ------------------------------------------------------------------------
+// Everything here is drawn only while trading is on; in Normal mode the page looks exactly as before.
+const tradeUi={tab:'positions',history:null,historyAt:0,historyLoading:false,notice:'',edit:null,riskDraft:null};
+/** A contract's live quote merged over its chain snapshot (bid, ask, LTP). */
+function quoteFor(symbol){
+  const feed=marketStatus(),live=feed?.quotes?.[symbol],leg=contractOf(symbol)?.leg;
+  const pick=(key)=>{const value=Number(live?.[key]);return value>0?value:Number(leg?.[key])>0?Number(leg[key]):null};
+  return {ltp:pick('ltp'),bid:pick('bid'),ask:pick('ask')};
+}
+function contractOf(symbol){
+  for(const [expiry,chain] of Object.entries(marketStatus()?.chains||{}))for(const row of chain.rows||[])
+    for(const side of ['ce','pe'])if(row[side]?.symbol===symbol)return {expiry,side:side.toUpperCase(),strike:row.strike,leg:row[side]};
+  return null;
+}
+function chartTradeButton(side,strike){
+  const q=optionQuote(side,Number(strike),state.expiry);if(!q?.symbol)return '';
+  return `<button type="button" class="chart-trade" data-action="open-ticket" data-side="BUY" data-symbol="${escapeHtml(q.symbol)}" data-label="${escapeHtml(`NIFTY ${fmt(Number(strike),0)} ${side} · ${state.expiry}`)}" title="Open the order ticket for ${fmt(Number(strike),0)} ${side}">Trade</button>`;
+}
+function ticketDrawer(){return renderTicket(state.ticket,{trading:tradingOf(marketStatus()),quote:quoteFor(state.ticket.symbol),spot:SPOT})}
+function tradesPage(){
+  const trading=tradingOf(marketStatus());
+  return renderTradesPage({trading,quotes:marketStatus()?.quotes||{},tab:tradeUi.tab,history:tradeUi.history,notice:tradeUi.notice,edit:tradeUi.edit,riskDraft:tradeUi.riskDraft,
+    header:pageHeader('ORDERS · POSITIONS · RISK','Trades',trading.mode==='none'?'Trading is off. Switch to Paper mode to practise with simulated orders.':`${trading.mode==='live'?'Live':'Paper'} orders, positions, tradebook, P&L and risk limits.`)});
+}
+// A redraw must not take the cursor out of a field being typed in (ticket, risk form, order edit).
+function captureFocus(){
+  const active=document.activeElement,data=active?.dataset;if(!data)return null;
+  const key=['ticketField','riskField','orderEdit'].find(name=>name in data);if(!key)return null;
+  let start=null,end=null;try{start=active.selectionStart;end=active.selectionEnd}catch{}
+  return {selector:`[data-${key.replace(/[A-Z]/g,c=>'-'+c.toLowerCase())}="${data[key]}"]`,start,end};
+}
+function restoreFocus(focus){
+  if(!focus)return;const node=document.querySelector?.(focus.selector);if(!node)return;
+  node.focus?.();try{if(focus.start!==null)node.setSelectionRange(focus.start,focus.end)}catch{}
+}
+function applyTrading(trading){
+  const current=marketStatus();if(!current||!trading)return;
+  const before=tradingOf(current).mode;setLiveState({...current,trading});
+  if(trading.mode!==before){if(trading.mode==='none')state.ticket=null;render();return}
+  refreshTradingUi();
+}
+function refreshTradingUi(){
+  const trading=tradingOf(marketStatus()),quotes=marketStatus()?.quotes||{};
+  const strip=document.querySelector('.trade-strip');if(strip)strip.outerHTML=tradeStrip(trading,quotes);
+  if(getRoute()==='/trades'){const page=document.querySelector('.trades-page');
+    // Leave the page alone while a field on it is being edited; the next update or tab click redraws it.
+    if(page&&!page.contains?.(document.activeElement))page.outerHTML=tradesPage();
+    if(['pnl','tradebook'].includes(tradeUi.tab))loadTradeHistory(true)}
+  if(state.ticket){const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(state.ticket,{trading,quote:quoteFor(state.ticket.symbol),spot:SPOT})}
+}
+// Each quotes message: the strip's P&L, the Positions tab's live columns and the ticket's bid/LTP/ask.
+function refreshTradingLive(){
+  const feed=marketStatus(),trading=tradingOf(feed);if(!tradingOn(feed))return;
+  const quotes=feed.quotes||{},pnl=dayPnl(trading,quotes),money=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}`;
+  const strip=document.querySelector('[data-strip-pnl]');if(strip){strip.textContent=money(pnl);strip.className=pnl>0?'positive':pnl<0?'negative':''}
+  if(getRoute()==='/trades'&&tradeUi.tab==='positions'){
+    const twoDp=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}`,cls=v=>v>0?'positive':v<0?'negative':'';
+    for(const p of livePositions(trading,quotes)){
+      const row=document.querySelector(`[data-position="${p.symbol}|${p.productType}"]`);if(!row)continue;
+      const set=(selector,text,tone)=>{const cell=row.querySelector(selector);if(cell){cell.textContent=text;if(tone!==undefined)cell.className=tone}};
+      set('[data-ltp]',p.ltp!==null?`₹${fmt(p.ltp)}`:'—');if(p.netQty)set('[data-unrealized]',twoDp(p.unrealized),cls(p.unrealized));set('[data-pnl]',twoDp(p.pnl),cls(p.pnl));
+    }
+    for(const selector of ['[data-total-pnl]','[data-summary-pnl]']){const node=document.querySelector(selector);if(node){node.textContent=twoDp(pnl);node.className=cls(pnl)}}
+  }
+  if(state.ticket){
+    const quote=quoteFor(state.ticket.symbol);
+    document.querySelectorAll('[data-ticket-quote]').forEach(node=>{const value=quote[node.dataset.ticketQuote];node.textContent=Number.isFinite(value)?fmt(value):'—'});
+    if(state.ticket.priceMode!=='manual'){const input=document.querySelector('[data-ticket-field="price"]'),price=ticketPrice(state.ticket,quote);if(input&&document.activeElement!==input)input.value=Number.isFinite(price)?price.toFixed(2):''}
+    const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(state.ticket,{trading,quote,spot:SPOT});
+  }
+}
+async function tradingRequest(url,body){
+  const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  let data=null;try{data=await response.json()}catch{}
+  if(data?.trading)applyTrading(data.trading);
+  if(!response.ok)throw new Error(data?.error||`Request failed (${response.status})`);
+  return data;
+}
+async function loadTradeHistory(force=false){
+  if(tradeUi.historyLoading||(!force&&tradeUi.history&&Date.now()-tradeUi.historyAt<30000))return;
+  tradeUi.historyLoading=true;
+  try{const response=await fetch('/api/trading/history');if(!response.ok)throw new Error(`${response.status}`);tradeUi.history=await response.json()}
+  catch(error){tradeUi.history={error:error.message}}
+  finally{tradeUi.historyLoading=false;tradeUi.historyAt=Date.now()}
+  if(getRoute()==='/trades'&&['pnl','tradebook'].includes(tradeUi.tab)){const page=document.querySelector('.trades-page');if(page)page.outerHTML=tradesPage()}
+}
+async function openTicket({symbol,label,side,source}){
+  if(!tradingOn(marketStatus())||!symbol)return;
+  state.detail=null;state.ticket=newTicket({symbol,label,side,source});render();
+  const contract=contractOf(symbol);if(contract)watchContract(contract.expiry,contract.side,contract.strike);
+  const ticket=state.ticket;
+  try{const response=await fetch(`/api/trading/spec?${new URLSearchParams({symbol})}`);
+    if(!response.ok)throw new Error(await response.text()||`Contract details unavailable (${response.status})`);
+    ticket.spec=await response.json();if(ticket.spec.label)ticket.label=ticket.spec.label}
+  catch(error){ticket.specError=error.message}
+  if(state.ticket===ticket)render();
+}
+async function sendTicket(){
+  const ticket=state.ticket;if(!ticket||ticket.sending)return;
+  const trading=tradingOf(marketStatus()),quote=quoteFor(ticket.symbol),preview=ticketPreview(ticket,quote,SPOT);
+  ticket.error='';ticket.message='';
+  if(!(preview.qty>0)){ticket.error='Enter a whole number of lots.';render();return}
+  if(!(preview.price>0)){ticket.error='Enter a limit price (or pick bid, LTP or ask).';render();return}
+  if(trading.settings?.confirm!==false&&!ticket.confirming){ticket.confirming=true;render();return}
+  ticket.sending=true;ticket.confirming=false;render();
+  try{
+    const data=await tradingRequest('/api/orders',ticketRequest(ticket,quote)),order=data.order;
+    const filled=order.status===2;
+    showToast(`${trading.mode==='live'?'Live':'Paper'} ${order.side===1?'buy':'sell'} ${filled?'filled':'order placed'}`,
+      `${order.qty} ${order.label||order.symbol} · ${filled?`filled at ₹${fmt(order.tradedPrice)}`:`limit ₹${fmt(order.limitPrice)}, pending`} · ${order.id}`,{kind:'order',className:'order-toast',duration:8000,href:'#/trades'});
+    if(state.ticket===ticket)state.ticket=null;
+  }catch(error){
+    ticket.error=error.message;
+    // The server kept the rejected order under this ID; the next attempt needs a new one. A lost
+    // connection keeps it, so resending can never place the order twice.
+    if(!/Failed to fetch|NetworkError|network/i.test(error.message))renewTicketId(ticket);
+  }finally{ticket.sending=false}
+  render();
+}
+function setupTradingEvents(){
+  root.addEventListener('input',e=>{
+    const field=e.target.dataset?.ticketField,ticket=state.ticket;
+    if(field&&ticket){ticket[field]=e.target.value;if(field==='price')ticket.priceMode='manual';ticket.confirming=false;
+      if(field==='price')document.querySelectorAll('.ticket-quote-cell').forEach(cell=>cell.classList.toggle('active',false));
+      const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(ticket,{trading:tradingOf(marketStatus()),quote:quoteFor(ticket.symbol),spot:SPOT});
+      document.querySelector('.ticket-confirm')?.remove();return}
+    const risk=e.target.dataset?.riskField;if(risk){tradeUi.riskDraft={...(tradeUi.riskDraft||{}),[risk]:e.target.type==='checkbox'?e.target.checked:e.target.value};return}
+    const edit=e.target.dataset?.orderEdit;if(edit&&tradeUi.edit)tradeUi.edit[edit]=e.target.value;
+  });
+  root.addEventListener('change',e=>{const risk=e.target.dataset?.riskField;if(risk&&e.target.type==='checkbox')tradeUi.riskDraft={...(tradeUi.riskDraft||{}),[risk]:e.target.checked}});
+  root.addEventListener('click',async e=>{
+    const target=e.target.closest('[data-action]');if(!target)return;
+    const action=target.dataset.action,ticket=state.ticket,redrawPage=()=>{const page=document.querySelector('.trades-page');if(page)page.outerHTML=tradesPage();else render()};
+    if(action==='open-ticket'){e.preventDefault();openTicket({symbol:target.dataset.symbol,label:target.dataset.label,side:target.dataset.side,source:target.dataset.source||''});return}
+    if(action==='close-ticket'){state.ticket=null;render();return}
+    if(action==='ticket-side'&&ticket){ticket.side=target.dataset.value;if(ticket.priceMode!=='manual')ticket.priceMode=ticket.side==='SELL'?'bid':'ask';ticket.confirming=false;render();return}
+    if(action==='ticket-price-mode'&&ticket){ticket.priceMode=target.dataset.value;ticket.confirming=false;render();return}
+    if(action==='ticket-product'&&ticket){ticket.product=target.dataset.value;ticket.confirming=false;render();return}
+    if(action==='ticket-send'){sendTicket();return}
+    if(action==='trades-tab'){if(TRADE_TABS.some(([value])=>value===target.dataset.value)){tradeUi.tab=target.dataset.value;tradeUi.edit=null;tradeUi.notice=''}
+      redrawPage();if(['pnl','tradebook'].includes(tradeUi.tab))loadTradeHistory();return}
+    const act=async(run,{after}={})=>{tradeUi.notice='';target.disabled=true;try{await run();after?.()}catch(error){tradeUi.notice=error.message}finally{target.disabled=false}
+      if(getRoute()==='/trades')redrawPage()};
+    if(action==='trade-mode'){const mode=target.dataset.value;await act(()=>tradingRequest('/api/trading/mode',{mode}));return}
+    if(action==='trade-kill'){await act(()=>tradingRequest('/api/trading/kill',{on:target.dataset.value==='on'}));return}
+    if(action==='trade-risk-save'){const draft=tradeUi.riskDraft||{};await act(()=>tradingRequest('/api/trading/risk',draft),{after:()=>{tradeUi.riskDraft=null}});return}
+    if(action==='trade-exit'){await act(()=>tradingRequest('/api/positions/exit',{symbol:target.dataset.symbol,productType:target.dataset.product,clientId:`${Date.now()}`}));return}
+    if(action==='trade-exit-all'){if(target.dataset.armed!=='1'){target.dataset.armed='1';target.textContent='Click again to exit all';setTimeout(()=>{if(target.isConnected!==false){target.dataset.armed='';target.textContent='Exit all'}},4000);return}
+      await act(()=>tradingRequest('/api/positions/exit',{all:true,clientId:`${Date.now()}`}));return}
+    if(action==='order-cancel'){await act(()=>tradingRequest('/api/orders/cancel',{id:target.dataset.id}));return}
+    if(action==='order-cancel-all'){await act(()=>tradingRequest('/api/orders/cancel',{all:true}));return}
+    if(action==='order-edit'){const order=tradingOf(marketStatus()).orders?.find(o=>o.id===target.dataset.id);if(order){tradeUi.edit={id:order.id,price:String(order.limitPrice),qty:String(order.qty)};redrawPage()}return}
+    if(action==='order-edit-cancel'){tradeUi.edit=null;redrawPage();return}
+    if(action==='order-save'&&tradeUi.edit){const edit=tradeUi.edit;try{await tradingRequest('/api/orders/modify',{id:edit.id,limitPrice:Number(edit.price),qty:Number(edit.qty)});tradeUi.edit=null}catch(error){edit.error=error.message}redrawPage();return}
+  });
+}
 function basicPage(route){
   if(route==='/strategies')return strategiesPage();
   if(route==='/market-profile')return marketProfilePage();
   if(route==='/news'){const {data,error,loading,newKeys}=newsController.getState();return renderNewsPage(data,error,loading,newKeys)}
+  if(route==='/trades')return tradesPage();
+  const trading=tradingOn(marketStatus()),futureTrade=trading&&marketStatus()?.futureSymbol?tradeButtons(marketStatus().futureSymbol,'NIFTY Futures'):'';
   const quoteMove=kind=>{const change=dayChange(kind);return change===null?'—':`${change>=0?'+':'−'}${Math.abs(change).toFixed(2)}%`};
-  return `<div class="detail-page basic-page">${pageHeader('MARKET WATCH','Watchlist','A quick view of related indices and pinned option contracts.')}<div class="basic-grid"><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">INDICES · ${marketStatus()?.chain?'FYERS':'DEMO'}</span><h2>Related markets</h2></div></div>${[['NIFTY 50',fmt(SPOT),quoteMove('spot')],['NIFTY Futures',marketStatus()?.chain&&!marketStatus()?.quotes?.[marketStatus()?.futureSymbol]?'—':fmt(FUTURE),quoteMove('future')],...(marketStatus()?.chain?[]:[['BANKNIFTY','54,128.40','+0.21%']]),['India VIX',marketStatus()?.chain?(marketStatus()?.quotes?.['NSE:INDIAVIX-INDEX']?.ltp?fmt(marketStatus().quotes['NSE:INDIAVIX-INDEX'].ltp):marketStatus()?.chain?.vix?fmt(marketStatus().chain.vix):'—'):'12.84',quoteMove('vix')]].map(([n,p,c])=>`<div class="watch-row"><strong>${n}</strong><span>${p}</span><b class="${c.startsWith('+')?'positive':'negative'}">${c}</b></div>`).join('')}${watchIndexRows()}</section><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">PINNED CONTRACTS</span><h2>Options to compare</h2></div></div>${state.pinned.length?state.pinned.map(key=>{const [expiry,side,strike]=key.split('|'),q=toQuote(side,strike,expiry);return `<div class="watch-row"><strong>${fmt(Number(strike),0)} ${side}<small>${expiry}</small></strong><span>₹${fmt(q.ltp)}</span><button type="button" class="row-detail" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}">${icon('arrow',16)}</button></div>`}).join(''):'<div class="mini-empty">No contracts pinned yet. Open a contract detail to add one.</div>'}</section></div></div>`;
+  return `<div class="detail-page basic-page">${pageHeader('MARKET WATCH','Watchlist','A quick view of related indices and pinned option contracts.')}<div class="basic-grid"><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">INDICES · ${marketStatus()?.chain?'FYERS':'DEMO'}</span><h2>Related markets</h2></div></div>${[['NIFTY 50',fmt(SPOT),quoteMove('spot')],['NIFTY Futures',marketStatus()?.chain&&!marketStatus()?.quotes?.[marketStatus()?.futureSymbol]?'—':fmt(FUTURE),quoteMove('future'),futureTrade],...(marketStatus()?.chain?[]:[['BANKNIFTY','54,128.40','+0.21%']]),['India VIX',marketStatus()?.chain?(marketStatus()?.quotes?.['NSE:INDIAVIX-INDEX']?.ltp?fmt(marketStatus().quotes['NSE:INDIAVIX-INDEX'].ltp):marketStatus()?.chain?.vix?fmt(marketStatus().chain.vix):'—'):'12.84',quoteMove('vix')]].map(([n,p,c,extra=''])=>`<div class="watch-row"><strong>${n}</strong><span>${p}</span><b class="${c.startsWith('+')?'positive':'negative'}">${c}</b>${extra}</div>`).join('')}${watchIndexRows()}</section><section class="panel watch-card"><div class="feature-head"><div><span class="eyebrow">PINNED CONTRACTS</span><h2>Options to compare</h2></div></div>${state.pinned.length?state.pinned.map(key=>{const [expiry,side,strike]=key.split('|'),q=toQuote(side,strike,expiry);return `<div class="watch-row"><strong>${fmt(Number(strike),0)} ${side}<small>${expiry}</small></strong><span>₹${fmt(q.ltp)}</span>${trading?tradeButtons(q.symbol,`NIFTY ${fmt(Number(strike),0)} ${side} · ${expiry}`):''}<button type="button" class="row-detail" data-action="show-detail" data-side="${side}" data-strike="${strike}" data-expiry="${expiry}">${icon('arrow',16)}</button></div>`}).join(''):'<div class="mini-empty">No contracts pinned yet. Open a contract detail to add one.</div>'}</section></div></div>`;
 }
 
 // Scroll positions of every scrolled element, keyed by tag/classes and position among matches.
@@ -665,15 +829,17 @@ function restoreScroll({saved,x,y}){
 }
 let renderedRoute=null;const tabScroll={};
 function render(){
-  destroyCandleCharts();const route=getRoute(),scroll=route===renderedRoute?captureScroll():null;let body;
+  destroyCandleCharts();const route=getRoute(),scroll=route===renderedRoute?captureScroll():null,focus=captureFocus();let body;
   try{body=route==='/'?terminal():route==='/option-chain'?detailedChain():route==='/gex'?detailedGex():route==='/analytics'?detailedAnalytics():basicPage(route)}
   catch(error){console.error('Page render failed:',error);body='<div class="detail-page basic-page"><section class="panel basic-card"><h1>Page temporarily unavailable</h1><p>Refresh the page to retry. Other pages remain available in the sidebar.</p></section></div>'}
   root.innerHTML=shell(route,body);
+  restoreFocus(focus);
   if(route==='/'){setupCandleCharts();setupChartSplitters();setupLayoutSplitter()}setupSplitters();
   ensureVisibleHistory();
   if(route==='/gex')loadGexSession();
   if(route==='/analytics'){loadChainSession();loadStraddle();setupTape(state.draft['/analytics'].expiry)}
   if(route==='/market-profile')loadProfile(route!==renderedRoute&&profileStale());
+  if(route==='/trades'&&['pnl','tradebook'].includes(tradeUi.tab))loadTradeHistory();
   if(route==='/strategies'){loadStrategyData();if(!strategyData.backtest||strategyData.backtest.running&&!strategyData.backtestTimer)loadBacktest(!strategyData.backtest)}
   // Same page: keep the reader's place, once sections filled in above have their final height. A new page starts at the top.
   if(scroll)restoreScroll(scroll);else if(renderedRoute!==null&&(window.scrollX||window.scrollY))window.scrollTo(0,0);renderedRoute=route;
@@ -764,6 +930,7 @@ function ensureVisibleHistory(){
 }
 let lastWatchlistRender=0;
 function refreshLiveUi(changedQuotes={}){
+  refreshTradingLive();
   const updated=document.querySelector('.top-asof');if(updated){const tick=marketStatus()?.lastTick;updated.textContent=`Price ${tick?new Date(tick*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—'} · Chain ${AS_OF}`}
   if(getRoute()==='/option-chain'){
     const expiry=state.draft['/option-chain'].expiry;
@@ -891,6 +1058,8 @@ function connectFeed(){
       const current=marketStatus();if(current){const previousSetups=current.setups;setLiveState({...current,direction:message.direction,...('setups' in message?{setups:message.setups}:{}),...('realizedVolatility20' in message?{realizedVolatility20:message.realizedVolatility20}:{})});refreshSetupUi(previousSetups);checkSetupAlerts(previousSetups);
         // Replace only the direction block: the panel keeps its scroll position and open evidence.
         const old=document.querySelector('.qa-direction');if(old&&getRoute()==='/'){old.outerHTML=renderDirection({evidenceOpen:!!old.querySelector('.factor-details')?.open});refreshContractQuality()}}
+    }else if(message.type==='trading'){
+      applyTrading(message.trading);
     }else if(message.type==='history'){
       refreshLoadedHistory(message.from,message.symbol);
     }
@@ -1124,6 +1293,7 @@ root.addEventListener('click',async e=>{
 });
 }
 setupJournalEvents();
+setupTradingEvents();
 window.addEventListener('keydown',e=>{
   if(!state.indicatorMenu||e.key!=='Tab')return;
   const controls=[...document.querySelectorAll('.indicator-dialog button,.indicator-dialog input')],first=controls[0],last=controls.at(-1);
@@ -1133,6 +1303,7 @@ window.addEventListener('keydown',e=>{
 window.addEventListener('hashchange',()=>{state.timeframeMenu=null;state.indicatorMenu=false;state.expanded=null;render()});
 document.addEventListener('visibilitychange',()=>{if(getRoute()==='/news'){if(document.hidden)newsController.stop();else{newsController.start();render()}}});
 window.addEventListener('online',render);window.addEventListener('offline',render);
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&state.ticket){state.ticket=null;render()}});
 window.addEventListener('keydown',e=>{if(e.key==='Escape'&&(state.detail||state.fyersSetupOpen||state.expanded||state.statusMenu||state.timeframeMenu||state.indicatorMenu||state.settingsOpen)){state.detail=null;state.fyersSetupOpen=false;state.expanded=null;state.statusMenu=false;state.timeframeMenu=null;state.indicatorMenu=false;state.settingsOpen=false;render()}});
 window.addEventListener('resize',()=>{const narrow=window.innerWidth<1500;if(narrow!==state.previousNarrow){state.previousNarrow=narrow;render()}});
 const breadthAgeTimer=setInterval(refreshBreadthUi,60_000);breadthAgeTimer.unref?.();

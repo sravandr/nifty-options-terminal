@@ -78,6 +78,8 @@ The detailed option chain and the Analytics OI map tag ΔOI with LB (long build-
 
 Pane sizes, timeframes, Scalper Mode, Expand Charts, the GEX overlay, chain range and pinned contracts are remembered in browser storage.
 
+**Chart scrolling and zoom.** Scrolling or zooming a candle chart moves the other charts on the **same timeframe** only: the 5m Futures and Spot charts move together, and a 1m CE or PE chart never squeezes them. A chart opens (and Reset panes and the jump-to-latest button return it) with about 45% of its width empty to the right of the latest candle, so the candles stay clear of the trade labels and the OI profile; you can scroll up to half the window past the last candle. The crosshair, with its time and price tags, also moves into that empty space.
+
 ## Build-up tags, net gamma and the rolling straddle
 
 **CE / PE chart headers** show the selected strike's build-up tag (LB, SB, SC, LU) next to the strike, with the same rule as the option chain: premium and OI change versus the previous close from the chain snapshot. Hover it for both changes. It updates with each chain refresh and follows the strike when you step it.

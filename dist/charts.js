@@ -80,10 +80,27 @@ export function normalizeChartView(view,length,rightPadding=0){
   const start=clamp(Math.round(view?.start??0),0,Math.min(max,limit-span));
   return {start,end:start+span};
 }
-const rightPadding=view=>Math.max(5,Math.min(30,Math.round((view.end-view.start+1)*.25)));
+// Empty space allowed to the right of the last candle: up to half the window, so the latest candle can sit
+// mid-chart, clear of the trade labels and the OI profile.
+const rightPadding=view=>Math.max(5,Math.round((view.end-view.start+1)*.5));
+/** A new chart's window: the latest candle a little past the middle (45% of the width is empty to its right). */
+export const RIGHT_SPACE=.45;
+const DEFAULT_WINDOW={'1m':110,'5m':80,'15m':64,'1h':56};
+export function defaultChartView(length,frame){
+  const total=DEFAULT_WINDOW[frame]??Math.max(20,length),pad=Math.round(total*RIGHT_SPACE),end=Math.max(0,length-1)+pad;
+  return {start:Math.max(0,end-total+1),end};
+}
+/** A bar's time, or for an index past the last bar (the empty space on the right) the time it would have. */
+const timeAt=(points,index,frame)=>points[index]?.time??(points.at(-1).time+(index-(points.length-1))*frameSeconds(frame));
+/** The bar index for a time: past the last bar it continues into the empty space at one bar per frame. */
+function hoverIndex(points,time,frame){
+  const last=points.at(-1).time;
+  if(time>last)return {index:points.length-1+Math.round((time-last)/frameSeconds(frame)),distance:0};
+  return nearestIndex(points,time);
+}
 function viewFor(inst){
   let view=viewByChart.get(inst.viewKey);
-  if(!view){const span=inst.frame==='1m'?90:inst.frame==='5m'?62:inst.points.length;view={start:Math.max(0,inst.points.length-span),end:inst.points.length-1};viewByChart.set(inst.viewKey,view)}
+  if(!view){view=defaultChartView(inst.points.length,inst.frame);viewByChart.set(inst.viewKey,view)}
   Object.assign(view,normalizeChartView(view,inst.points.length,rightPadding(view)));
   return view;
 }
@@ -258,10 +275,10 @@ function draw(inst){
     if(showChartGrid){ctx.beginPath();ctx.moveTo(plot.x,y+.5);ctx.lineTo(plot.x+plot.w,y+.5);ctx.stroke()}
     ctx.fillText(fmt(value,axis.digits),plot.x+plot.w+8,y+4);
   }
-  for(let i=s;i<=e;i+=Math.max(1,Math.ceil(n/(frame==='1h'?4:6)))){
+  for(let i=s;i<=view.end;i+=Math.max(1,Math.ceil(n/(frame==='1h'?4:6)))){
     const x=xOf(i);
     if(showChartGrid){ctx.beginPath();ctx.moveTo(x+.5,plot.y);ctx.lineTo(x+.5,plot.y+plot.h);ctx.stroke()}
-    ctx.fillText(axisLabel(points[i].time,frame),Math.max(5,x-(frame==='1h'?23:14)),h-7);
+    ctx.fillText(axisLabel(timeAt(points,i,frame),frame),Math.max(5,x-(frame==='1h'?23:14)),h-7);
   }
   const showFiveMinuteGuides=frame==='1m',showHourlyGuides=frame==='1m'||frame==='5m'||frame==='15m';
   if(showFiveMinuteGuides||showHourlyGuides){
@@ -295,12 +312,13 @@ function draw(inst){
     if(countdown){ctx.font='600 9px Segoe UI, Arial';ctx.fillText(countdown,plot.x+plot.w+5,lastY+11)}
   }
   if(state.hoverTime!==null){
-    const {index,distance}=nearestIndex(points,state.hoverTime);
+    const {index,distance}=hoverIndex(points,state.hoverTime,frame);
     const tolerance=frame==='1D'?86400:frame==='1h'?3600:frame==='15m'?900:frame==='5m'?300:60;
-    if(index>=s&&index<=e&&distance<=tolerance){
-      const x=xOf(index),p=points[index];ctx.save();ctx.setLineDash([4,3]);ctx.strokeStyle=c.cross;
+    if(index>=s&&index<=view.end&&distance<=tolerance){
+      // Past the last candle (the empty space) there is no bar: the crosshair and its time and price tags only.
+      const x=xOf(index),p=points[index],time=timeAt(points,index,frame);ctx.save();ctx.setLineDash([4,3]);ctx.strokeStyle=c.cross;
       ctx.beginPath();ctx.moveTo(x+.5,plot.y);ctx.lineTo(x+.5,plot.y+plot.h);ctx.stroke();
-      const activeCross=state.active===inst,crossPrice=activeCross?clamp(state.hoverPrice??p.close,lo,hi):null,crossY=activeCross?yOf(crossPrice):null;
+      const activeCross=state.active===inst,crossPrice=activeCross?clamp(state.hoverPrice??p?.close??points.at(-1).close,lo,hi):null,crossY=activeCross?yOf(crossPrice):null;
       if(activeCross){ctx.beginPath();ctx.moveTo(plot.x,crossY+.5);ctx.lineTo(plot.x+plot.w,crossY+.5);ctx.stroke()}
       ctx.restore();
       if(activeCross){
@@ -309,8 +327,8 @@ function draw(inst){
         ctx.fillStyle='#fff';ctx.font='600 10px Segoe UI, Arial';ctx.textAlign='center';ctx.fillText(fmt(crossPrice,kind==='vix'?2:kind==='option'?1:0),axisX+axisW/2,labelY+3.5);ctx.textAlign='left';
       }
       ctx.fillStyle=c.text;ctx.font='600 11px Segoe UI, Arial';
-      ctx.fillText(`${timeLabel(p.time,frame)}  O ${fmt(p.open)}  H ${fmt(p.high)}  L ${fmt(p.low)}  C ${fmt(p.close)}${volumeEnabled&&hasVolume(kind)&&Number.isFinite(Number(p.volume))?`  V ${fmt(Number(p.volume),0)}`:''}`,14,40);
-      const label=timeLabel(p.time,frame);ctx.font='600 10px Segoe UI, Arial';
+      if(p)ctx.fillText(`${timeLabel(p.time,frame)}  O ${fmt(p.open)}  H ${fmt(p.high)}  L ${fmt(p.low)}  C ${fmt(p.close)}${volumeEnabled&&hasVolume(kind)&&Number.isFinite(Number(p.volume))?`  V ${fmt(Number(p.volume),0)}`:''}`,14,40);
+      const label=timeLabel(time,frame);ctx.font='600 10px Segoe UI, Arial';
       const labelWidth=Math.ceil(ctx.measureText(label).width)+12,labelHeight=18,labelX=clamp(x-labelWidth/2,plot.x,plot.x+plot.w-labelWidth),labelY=plot.y+plot.h+4;
       ctx.fillStyle=c.crossTag;ctx.fillRect(labelX,labelY,labelWidth,labelHeight);
       ctx.fillStyle='#fff';ctx.textAlign='center';ctx.fillText(label,labelX+labelWidth/2,labelY+12.5);ctx.textAlign='left';
@@ -341,17 +359,19 @@ export function synchronizedChartView(source,sourceView,sourceFrame,target,targe
   if(last<target[0].time)return null;
   const start=nearestIndex(target,first).index;
   const targetStep=frameSeconds(targetFrame);
-  const margin=Math.min(30,Math.max(0,
+  const margin=Math.min(rightPadding(sourceView),Math.max(0,
     Math.ceil(sourceMargin*frameSeconds(sourceFrame)/targetStep),
     Math.ceil((last-target.at(-1).time)/targetStep)));
   const end=margin?target.length-1+margin:nearestIndex(target,last).index;
   return normalizeChartView({start,end:Math.max(start,end)},target.length,
     Math.max(rightPadding(targetView),margin));
 }
+/** Scrolling or zooming one chart moves the others on the same timeframe only (5m with 5m, 1m with 1m),
+ * so a 1m option chart never squeezes the 5m Futures and Spot charts. */
 function syncVisibleTime(inst,view){
   if(!inst.points.length)return;
   for(const other of instances){
-    if(other===inst||!other.points.length)continue;
+    if(other===inst||!other.points.length||other.frame!==inst.frame)continue;
     const target=viewFor(other),next=synchronizedChartView(
       inst.points,view,inst.frame,other.points,target,other.frame);
     if(next)Object.assign(target,next);
@@ -362,9 +382,7 @@ export function rebaseChartView(view,previous,next,frame){
   if(!view||!next.length)return view;
   const span=view.end-view.start;
   if(!previous.length){
-    const initial=frame==='1m'?90:frame==='5m'?62:next.length;
-    view.end=next.length-1;
-    view.start=Math.max(0,view.end-initial+1);
+    Object.assign(view,defaultChartView(next.length,frame));
   }else if(view.end>=previous.length-1){
     // Keep any user-chosen space to the right of the last candle as live bars arrive.
     const margin=view.end-(previous.length-1);
@@ -423,7 +441,7 @@ export function setupCandleCharts(){
       const index=clamp(Math.floor((x-8)/plotW*(view.end-view.start+1))+view.start,view.start,view.end);
       const domain=priceDomain(inst,view),crossY=clamp(y,10,10+plotH);
       state.hoverX=x;state.hoverY=y;
-      if(!points[index])return;state.hoverTime=points[index].time;state.hoverPrice=domain.hi-(crossY-10)/plotH*(domain.hi-domain.lo);state.active=inst;scheduleDraw();
+      if(!points.length)return;state.hoverTime=timeAt(points,index,frame);state.hoverPrice=domain.hi-(crossY-10)/plotH*(domain.hi-domain.lo);state.active=inst;scheduleDraw();
     };
     const onLeave=()=>{if(state.pan?.inst!==inst){state.hoverTime=null;state.hoverPrice=null;state.active=null;scheduleDraw()}};
     const onDown=e=>{const rect=canvas.getBoundingClientRect(),view=viewFor(inst),x=e.clientX-rect.left,y=e.clientY-rect.top,hit=tradeHitAt(inst,x,y);
@@ -448,7 +466,7 @@ export function refreshCandleCharts(){
   if(changed.length)scheduleDraw(changed);
   return changed.length;
 }
-export function jumpToLatestChart(id){const inst=instances.find(item=>item.canvas.dataset.chartId===id);if(!inst||!inst.points.length)return;const view=viewFor(inst),span=view.end-view.start;view.end=inst.points.length-1;view.start=Math.max(0,view.end-span);scheduleDraw()}
+export function jumpToLatestChart(id){const inst=instances.find(item=>item.canvas.dataset.chartId===id);if(!inst||!inst.points.length)return;const view=viewFor(inst),span=view.end-view.start;view.end=inst.points.length-1+Math.round((span+1)*RIGHT_SPACE);view.start=Math.max(0,view.end-span);scheduleDraw()}
 export function resetChartViews(){viewByChart.clear();priceScaleByChart.clear();drawAll()}
 export function destroyCandleCharts(){instances.forEach(i=>i.cleanup?.());instances=[];state.pan=null;state.active=null;state.hoverTime=null;state.hoverPrice=null}
 // Redraw only charts whose bar-close countdown label changed, including when a bar closes

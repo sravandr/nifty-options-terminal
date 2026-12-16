@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bars, barCloseTime, barCountdown, normalizeChartView, rebaseChartView, synchronizedChartView, resetChartViews, setChartGridEnabled, setupCandleCharts, refreshCandleCharts, destroyCandleCharts } from '../dist/charts.js';
+import { bars, barCloseTime, barCountdown, normalizeChartView, rebaseChartView, synchronizedChartView, defaultChartView, resetChartViews, setChartGridEnabled, setupCandleCharts, refreshCandleCharts, destroyCandleCharts } from '../dist/charts.js';
 import { ATM, EXPIRIES, candles, compactGexProfile, demoMarket, displayGexProfile, hasLiveCandles, setLiveHistory, setLiveState } from '../dist/data.js';
 import { renderDirection, renderQuickAnalysis } from '../dist/quick-analysis.js';
 import { contractAttractiveness, thetaHurdle } from '../dist/contract-attractiveness.js';
@@ -129,6 +129,16 @@ test('dragging into future space synchronizes every chart window', () => {
   assert.deepEqual(synchronizedChartView(points,source,'5m',points.slice(0,98),{start:82,end:97},'5m'),source);
   assert.deepEqual(synchronizedChartView(points,source,'5m',[points[99]],{start:0,end:0},'5m'),{start:0,end:5});
   assert.deepEqual(synchronizedChartView(points,{start:40,end:60},'5m',points,{start:40,end:60},'5m'),{start:40,end:60});
+});
+
+test('a new chart leaves about 45% of its width empty right of the latest candle', () => {
+  assert.deepEqual(defaultChartView(300,'1m'),{start:240,end:349});     // 110 bars wide, 50 of them empty
+  assert.deepEqual(defaultChartView(300,'5m'),{start:256,end:335});     // 80 wide, 36 empty
+  assert.deepEqual(defaultChartView(10,'5m'),{start:0,end:45});         // few candles: the space stays
+  // That much space survives normalising, and a same-timeframe chart copies it (no 30-bar cap).
+  assert.deepEqual(normalizeChartView({start:240,end:349},300,55),{start:240,end:349});
+  const points=Array.from({length:300},(_,i)=>({time:i*60}));
+  assert.deepEqual(synchronizedChartView(points,{start:240,end:349},'1m',points,{start:200,end:299},'1m'),{start:240,end:349});
 });
 
 test('hiding the standard grid keeps the custom time guides', () => {

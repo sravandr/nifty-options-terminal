@@ -1,0 +1,353 @@
+"""Paper trading: order lifecycle, exchange-rule rejections, fills, risk limits, the order log."""
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+
+import trading
+from trading import (BUY, SELL, CANCELLED, FILLED, PENDING, REJECTED, OrderRejected, TradingDesk, TradingDisabled,
+                     build_positions, contract_specs, daily_pnl, max_order_quantity)
+
+IST = ZoneInfo("Asia/Kolkata")
+CE = "NSE:NIFTY26D2225000CE"
+PE = "NSE:NIFTY26D2225000PE"
+FUT = "NSE:NIFTY26DECFUT"
+SPECS = {
+    CE: {"lot": 65, "tick": 0.05, "freeze": 1755, "upper": 900.0, "lower": 0.05, "expiry": 1798000000, "label": "NIFTY 22 Dec 26 25000 CE"},
+    PE: {"lot": 65, "tick": 0.05, "freeze": 1755, "upper": 900.0, "lower": 0.05, "expiry": 1798000000, "label": "NIFTY 22 Dec 26 25000 PE"},
+    FUT: {"lot": 65, "tick": 0.1, "freeze": 1755, "upper": 28000.0, "lower": 23000.0, "expiry": 1798538400, "label": "NIFTY 29 Dec 26 FUT"},
+}
+
+
+class Clock:
+    def __init__(self, at):
+        self.now = at
+        self.mono = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def monotonic(self):
+        return self.mono
+
+
+def at(hour, minute, day=16):
+    return datetime(2026, 12, day, hour, minute, tzinfo=IST).timestamp()
+
+
+class DeskCase(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.local = Path(self.dir.name)
+        self.clock = Clock(at(10, 0))
+        self.quotes = {}
+        self.desk = self.make()
+        self.desk.set_mode("paper")
+        self.ids = 0
+
+    def make(self):
+        return TradingDesk(self.local, specs=SPECS.get, quotes=self.quotes.get, spot=lambda: 25000.0,
+                           clock=self.clock, monotonic=self.clock.monotonic)
+
+    def tearDown(self):
+        if self.desk.log:
+            self.desk.log.close()
+        self.dir.cleanup()
+
+    def order(self, **changes):
+        self.ids += 1
+        self.clock.mono += 1                      # one action a second: never the rate cap unless a test wants it
+        request = {"clientId": f"c{self.ids}", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 100.0,
+                   "productType": "INTRADAY", **changes}
+        return self.desk.place(request)
+
+    def tick(self, symbol=CE, ltp=None, bid=None, ask=None):
+        quote = {"ltp": ltp, "bid": bid, "ask": ask}
+        self.quotes[symbol] = quote
+        if symbol in self.desk.watching:
+            self.desk.on_quote(symbol, quote)
+
+
+class LifecycleTests(DeskCase):
+    def test_limit_order_rests_then_fills_when_the_ask_reaches_it(self):
+        placed = self.order()
+        self.assertEqual(placed["status"], PENDING)
+        self.assertIn(CE, self.desk.watching)
+        self.tick(ltp=101, bid=100.5, ask=101.5)
+        self.assertEqual(self.desk.find(placed["id"])["status"], PENDING)
+        self.tick(ltp=100, bid=99.5, ask=99.9)
+        filled = self.desk.find(placed["id"])
+        self.assertEqual((filled["status"], filled["filledQty"], filled["tradedPrice"]), (FILLED, 65, 99.9))
+        self.assertNotIn(CE, self.desk.watching)
+        self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 65)
+
+    def test_a_trade_through_the_limit_fills_at_the_limit(self):
+        placed = self.order()
+        self.tick(ltp=99.5, bid=None, ask=None)
+        self.assertEqual(self.desk.find(placed["id"])["tradedPrice"], 100.0)
+
+    def test_marketable_order_fills_at_once_from_the_latest_quote(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        placed = self.order()
+        self.assertEqual((placed["status"], placed["tradedPrice"]), (FILLED, 98.1))
+
+    def test_sell_fills_at_the_bid(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.order()
+        sold = self.order(side="SELL", limitPrice=97.0)
+        self.assertEqual(sold["tradedPrice"], 97.9)
+        position = self.desk.snapshot()["positions"][0]
+        self.assertEqual((position["netQty"], position["realizedToday"]), (0, round((97.9 - 98.1) * 65, 2)))
+
+    def test_slippage_makes_the_price_worse_but_never_past_the_limit(self):
+        self.desk.update_settings({"slippageTicks": 2})
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.0}
+        self.assertEqual(self.order(limitPrice=100.0)["tradedPrice"], 98.1)
+        self.assertEqual(self.order(limitPrice=98.05)["tradedPrice"], 98.05)
+
+    def test_modify_and_cancel(self):
+        placed = self.order(limitPrice=90.0)
+        self.clock.mono += 1
+        modified = self.desk.modify(placed["id"], {"limitPrice": 92.5, "qty": 130})
+        self.assertEqual((modified["limitPrice"], modified["qty"]), (92.5, 130))
+        self.clock.mono += 1
+        cancelled = self.desk.cancel(placed["id"])
+        self.assertEqual(cancelled["status"], CANCELLED)
+        self.assertNotIn(CE, self.desk.watching)
+        self.clock.mono += 1
+        with self.assertRaisesRegex(OrderRejected, "only pending"):
+            self.desk.cancel(placed["id"])
+
+    def test_status_names_include_partial_and_trigger_pending(self):
+        names = {o["id"]: o["statusName"] for o in self.desk.snapshot()["orders"]}
+        self.assertEqual(names, {})
+        stop = self.order(type="SL", limitPrice=105.0, stopPrice=104.0)
+        self.assertEqual(self.desk.snapshot()["orders"][0]["statusName"], "trigger pending")
+        self.tick(ltp=104.2, bid=104.1, ask=104.3)
+        self.assertEqual(self.desk.find(stop["id"])["status"], FILLED)
+        self.assertEqual(trading._public({"status": PENDING, "filledQty": 65})["statusName"], "partial")
+
+    def test_repeated_client_id_never_sends_twice(self):
+        first = self.desk.place({"clientId": "same", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 90})
+        again = self.desk.place({"clientId": "same", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 90})
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(len([o for o in self.desk.broker.orders()]), 1)
+
+    def test_order_ids_are_unique_and_survive_a_restart(self):
+        first = self.order(limitPrice=90.0)["id"]
+        self.desk.log.close()
+        self.desk = self.make()                  # the saved mode is paper: the log is replayed
+        self.assertEqual(self.desk.mode, "paper")
+        self.assertEqual(self.desk.find(first)["status"], PENDING)
+        second = self.order(limitPrice=90.0)["id"]
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.startswith("PP261216-") and second.startswith("PP261216-"))
+
+
+class RejectionTests(DeskCase):
+    def rejected(self, pattern, **changes):
+        with self.assertRaisesRegex(OrderRejected, pattern):
+            self.order(**changes)
+        order = self.desk.snapshot()["orders"][0]
+        self.assertEqual(order["status"], REJECTED)
+        return order
+
+    def test_exchange_rules(self):
+        self.rejected("whole lots of 65", qty=100)
+        self.rejected("steps of ₹0.05", limitPrice=100.03)
+        self.rejected("outside the day's band", limitPrice=950.0)
+        self.desk.update_settings({"maxLotsPerOrder": 30, "capital": 5e6})     # the risk limit is checked first
+        self.rejected("maximum per order", qty=65 * 27)
+        self.rejected("No FYERS contract details", symbol="NSE:NIFTY26D2299999CE")
+        with self.assertRaisesRegex(OrderRejected, "Market orders are not allowed"):
+            self.order(type="MARKET")
+
+    def test_futures_use_their_own_tick(self):
+        self.rejected("steps of ₹0.1", symbol=FUT, limitPrice=25000.05)
+
+    def test_market_closed(self):
+        self.clock.now = at(16, 0)
+        self.rejected("Market closed")
+
+    def test_max_quantity_is_below_the_freeze_quantity(self):
+        self.assertEqual(max_order_quantity(SPECS[CE]), 1690)          # 26 lots of 65 (freeze 1755 = 27 lots)
+        self.desk.update_settings({"maxLotsPerOrder": 30, "capital": 5e6})
+        self.assertEqual(self.order(qty=1690, limitPrice=10.0)["status"], PENDING)
+
+
+class RiskTests(DeskCase):
+    def test_lots_per_order(self):
+        self.desk.update_settings({"maxLotsPerOrder": 2})
+        with self.assertRaisesRegex(OrderRejected, "3 lots is above the limit of 2"):
+            self.order(qty=195)
+
+    def test_open_positions_limit_allows_exits(self):
+        self.desk.update_settings({"maxOpenPositions": 1})
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.quotes[PE] = {"ltp": 50, "bid": 49.9, "ask": 50.1}
+        self.order()
+        with self.assertRaisesRegex(OrderRejected, "1 open positions; the limit is 1"):
+            self.order(symbol=PE)
+        self.assertEqual(self.order(side="SELL", limitPrice=97.0)["status"], FILLED)
+
+    def test_funds(self):
+        self.desk.update_settings({"capital": 10000})
+        with self.assertRaisesRegex(OrderRejected, "Insufficient funds"):
+            self.order(qty=650)
+
+    def test_kill_switch_cancels_and_blocks_new_exposure_but_not_exits(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.order()
+        resting = self.order(symbol=PE, limitPrice=10.0)
+        result = self.desk.set_kill(True)
+        self.assertEqual(result["cancelled"], [resting["id"]])
+        with self.assertRaisesRegex(OrderRejected, "kill switch is on"):
+            self.order(symbol=PE, limitPrice=10.0)
+        self.assertEqual(self.order(side="SELL", limitPrice=97.0)["status"], FILLED)
+        self.desk.set_kill(False)
+        self.assertEqual(self.order(symbol=PE, limitPrice=10.0)["status"], PENDING)
+
+    def test_daily_loss_limit(self):
+        self.desk.update_settings({"maxDailyLoss": 1000})
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.order()
+        self.quotes[CE] = {"ltp": 80, "bid": 79.9, "ask": 80.1}      # open loss (80 - 98.1) x 65 = -1,176.5
+        with self.assertRaisesRegex(OrderRejected, "loss has reached"):
+            self.order(symbol=PE, limitPrice=10.0)
+        self.assertTrue(self.desk.snapshot()["lossLocked"])
+        self.assertEqual(self.order(side="SELL", limitPrice=79.0)["status"], FILLED)
+
+    def test_order_rate_cap(self):
+        for n in range(trading.ORDER_RATE_PER_SECOND):
+            self.desk.place({"clientId": f"r{n}", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 50})
+        with self.assertRaisesRegex(OrderRejected, "rate limit"):
+            self.desk.place({"clientId": "r-last", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 50})
+        self.clock.mono += 1.01
+        self.assertEqual(self.desk.place({"clientId": "r-after", "symbol": CE, "side": "BUY", "qty": 65,
+                                          "limitPrice": 50})["status"], PENDING)
+
+    def test_settings_are_validated_and_kept(self):
+        with self.assertRaisesRegex(OrderRejected, "maxLotsPerOrder must be between"):
+            self.desk.update_settings({"maxLotsPerOrder": 0})
+        self.desk.update_settings({"maxDailyLoss": 2500})
+        self.desk.log.close()
+        self.desk = self.make()
+        self.assertEqual(self.desk.settings["maxDailyLoss"], 2500)
+
+
+class ExitPlanTests(DeskCase):
+    def test_stop_loss_and_target_become_an_oco_pair_after_the_fill(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        entry = self.order(exits={"stopLoss": 90.0, "target": 120.0})
+        self.assertEqual(entry["status"], FILLED)
+        exits = {o["role"]: o for o in self.desk.broker.orders() if o.get("role")}
+        self.assertEqual(set(exits), {"target", "stop"})
+        self.assertEqual((exits["target"]["side"], exits["target"]["limitPrice"]), (SELL, 120.0))
+        self.assertEqual((exits["stop"]["type"], exits["stop"]["stopPrice"], exits["stop"]["limitPrice"]), (4, 90.0, 87.3))
+        self.tick(ltp=89.5, bid=89.4, ask=89.6)                     # the stop triggers and fills at the bid
+        self.assertEqual(self.desk.find(exits["stop"]["id"])["status"], FILLED)
+        self.assertEqual(self.desk.find(exits["target"]["id"])["status"], CANCELLED)
+        self.assertEqual(self.desk.snapshot()["positions"][0]["netQty"], 0)
+
+    def test_exit_prices_must_be_on_the_right_side(self):
+        with self.assertRaisesRegex(OrderRejected, "Stop-loss must be below"):
+            self.order(exits={"stopLoss": 110.0})
+        with self.assertRaisesRegex(OrderRejected, "Target must be above"):
+            self.order(exits={"target": 90.0})
+
+    def test_intraday_square_off_at_15_20(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.order()
+        self.order(symbol=PE, limitPrice=10.0, productType="INTRADAY")
+        self.order(productType="MARGIN", limitPrice=99.0)
+        self.clock.now = at(15, 20)
+        self.quotes[CE] = {"ltp": 105, "bid": 104.9, "ask": 105.1}
+        self.desk.housekeeping()
+        book = self.desk.positions()
+        self.assertEqual(book[(CE, "INTRADAY")]["netQty"], 0)
+        self.assertEqual(book[(CE, "INTRADAY")]["realizedToday"], round((105 - 98.1) * 65, 2))
+        self.assertEqual(book[(CE, "MARGIN")]["netQty"], 65)               # carry-forward stays
+        self.assertFalse(any(o["status"] == PENDING and o["productType"] == "INTRADAY" for o in self.desk.broker.orders()))
+
+    def test_exit_orders_close_at_the_bid(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.order()
+        self.assertEqual(self.desk.exit_orders(), [{"symbol": CE, "side": SELL, "type": 1, "qty": 65,
+                                                    "limitPrice": 97.9, "productType": "INTRADAY"}])
+
+
+class ModeAndLogTests(DeskCase):
+    def test_normal_mode_refuses_everything_and_shows_nothing(self):
+        self.desk.set_mode("none")
+        self.assertEqual(self.desk.snapshot(), {"mode": "none", "configured": None})
+        with self.assertRaises(TradingDisabled):
+            self.order()
+        self.assertEqual(self.desk.symbols(), set())
+        self.assertEqual(json.loads((self.local / "trading-mode.json").read_text())["mode"], "none")
+
+    def test_live_cannot_be_set_from_the_page(self):
+        with self.assertRaisesRegex(OrderRejected, "server's configuration"):
+            self.desk.set_mode("live")
+
+    def test_switching_to_normal_needs_no_open_orders(self):
+        placed = self.order(limitPrice=90.0)
+        with self.assertRaisesRegex(OrderRejected, "Cancel the open paper orders"):
+            self.desk.set_mode("none")
+        self.clock.mono += 1
+        self.desk.cancel(placed["id"])
+        self.desk.set_mode("none")
+        self.desk.set_mode("paper")
+        self.assertEqual(self.desk.find(placed["id"])["status"], CANCELLED)
+
+    def test_the_log_is_append_only(self):
+        self.order(limitPrice=90.0)
+        db = sqlite3.connect(self.local / "trading-paper.sqlite3")
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+            db.execute("UPDATE order_log SET event='x'")
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+            db.execute("DELETE FROM order_log")
+        events = [row[0] for row in db.execute("SELECT event FROM order_log ORDER BY seq")]
+        db.close()
+        self.assertEqual(events, ["placed"])
+
+    def test_paper_records_are_kept_apart_from_live(self):
+        self.order(limitPrice=90.0)
+        self.assertTrue((self.local / "trading-paper.sqlite3").exists())
+        self.assertFalse((self.local / "trading-live.sqlite3").exists())
+
+    def test_symbols_to_stream(self):
+        self.quotes[CE] = {"ltp": 98, "bid": 97.9, "ask": 98.1}
+        self.order()
+        self.order(symbol=PE, limitPrice=10.0)
+        self.assertEqual(self.desk.symbols(), {CE, PE})
+
+
+class PositionTests(unittest.TestCase):
+    def test_average_cost_and_crossing_zero(self):
+        now = at(11, 0)
+        trades = [{"symbol": CE, "productType": "INTRADAY", "side": BUY, "qty": 130, "price": 100, "at": now},
+                  {"symbol": CE, "productType": "INTRADAY", "side": BUY, "qty": 65, "price": 106, "at": now},
+                  {"symbol": CE, "productType": "INTRADAY", "side": SELL, "qty": 260, "price": 110, "at": now}]
+        p = build_positions(trades, now)[(CE, "INTRADAY")]
+        self.assertEqual((p["netQty"], p["avgPrice"], p["realized"]), (-65, 110, 195 * 8))
+        self.assertEqual(daily_pnl(trades), [{"date": "2026-12-16", "realized": 1560.0, "trades": 3, "turnover": 48490.0}])
+
+    def test_contract_specs_from_the_fyers_master(self):
+        master = {CE: {"underSym": "NIFTY", "minLotSize": 65, "tickSize": 0.05, "qtyFreeze": "1755",
+                       "upperPrice": 6607.8, "lowerPrice": 5246.9, "expiryDate": "1797933600",
+                       "symbolDetails": "NIFTY 22 Dec 26 25000 CE"},
+                  "NSE:BANKNIFTY26DECFUT": {"underSym": "BANKNIFTY", "minLotSize": 30, "tickSize": 0.05}}
+        self.assertEqual(contract_specs(master), {CE: {"lot": 65, "tick": 0.05, "freeze": 1755, "upper": 6607.8,
+                                                       "lower": 5246.9, "expiry": 1797933600,
+                                                       "label": "NIFTY 22 Dec 26 25000 CE"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

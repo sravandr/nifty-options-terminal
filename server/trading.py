@@ -1,0 +1,979 @@
+"""Order placement: one broker interface, a paper simulator that follows FYERS' rules, risk limits
+and an order log that is only ever added to.
+
+Layers
+------
+* ``Broker`` is the interface every order goes through: place, modify, cancel, orders, trades,
+  positions, funds, and an order-update stream (``on_event``). ``NoneBroker`` (Normal mode) refuses
+  every action; ``PaperBroker`` simulates FYERS locally. A ``fyers`` broker is Stage 2.
+* ``TradingDesk`` sits in front of the broker and is the same in every mode: unique order IDs,
+  repeat-request protection, the order-rate cap, risk limits, the kill switch, stop-loss/target
+  exit orders, intraday square-off, and the append-only log.
+
+Paper and live keep separate files (``trading-paper.sqlite3`` / ``trading-live.sqlite3`` in
+``.local/``), so paper results never appear in live history.
+
+FYERS conventions kept here: side 1 = buy, -1 = sell; order type 1 = limit, 4 = stop-limit (2 market
+and 3 stop-market are refused); status 1 cancelled, 2 filled, 4 transit, 5 rejected, 6 pending
+(partially filled is 6 with a filled quantity); product types INTRADAY and MARGIN.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from market_session import ist_day, is_session_time, minute_of_day
+
+IST = ZoneInfo("Asia/Kolkata")
+MODES = ("none", "paper", "live")
+BUY, SELL = 1, -1
+LIMIT, STOP_LIMIT = 1, 4
+PRODUCTS = ("INTRADAY", "MARGIN")
+STATUS = {1: "cancelled", 2: "filled", 4: "transit", 5: "rejected", 6: "pending"}
+CANCELLED, FILLED, TRANSIT, REJECTED, PENDING = 1, 2, 4, 5, 6
+ORDER_RATE_PER_SECOND = 4          # hard cap on order actions, well below the exchange's 10/s
+SQUARE_OFF_MINUTE = 15 * 60 + 20   # INTRADAY positions are closed from 15:20 IST, as FYERS does
+STOP_LIMIT_BUFFER = 0.03           # an exit stop's limit sits 3% beyond its trigger
+SHORT_MARGIN_RATE = 0.12           # approximate SPAN + exposure for short options and futures
+DEFAULT_SETTINGS = {"capital": 500000.0, "maxDailyLoss": 10000.0, "maxLotsPerOrder": 10,
+                    "maxOpenPositions": 5, "slippageTicks": 0, "confirm": True}
+SETTING_LIMITS = {"capital": (10000, 1e9), "maxDailyLoss": (0, 1e8), "maxLotsPerOrder": (1, 500),
+                  "maxOpenPositions": (1, 100), "slippageTicks": (0, 50)}
+
+
+class OrderRejected(Exception):
+    """An order refused before it reaches the broker, or by the (simulated) exchange."""
+
+
+class TradingDisabled(OrderRejected):
+    """Normal mode: there is nowhere to send orders."""
+
+
+# Contract details -------------------------------------------------------------------------------
+def contract_specs(master: dict) -> dict:
+    """NIFTY options and futures from the FYERS symbol master: lot size, tick, freeze quantity, bands."""
+    specs = {}
+    for symbol, item in master.items():
+        if item.get("underSym") != "NIFTY" or not symbol.startswith("NSE:NIFTY"):
+            continue
+        try:
+            lot = int(item.get("minLotSize") or 0)
+            tick = float(item.get("tickSize") or 0)
+        except (TypeError, ValueError):
+            continue
+        if lot <= 0 or tick <= 0:
+            continue
+        number = lambda key: _float(item.get(key))
+        specs[symbol] = {"lot": lot, "tick": tick, "freeze": int(number("qtyFreeze") or 0),
+                         "upper": number("upperPrice"), "lower": number("lowerPrice"),
+                         "expiry": int(number("expiryDate") or 0),
+                         "label": item.get("symbolDetails") or item.get("symDetails") or symbol}
+    return specs
+
+
+def _float(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def max_order_quantity(spec: dict) -> int | None:
+    """Largest quantity one order may carry: whole lots strictly below the exchange freeze quantity.
+
+    NSE rejects an order at or above the freeze quantity; FYERS' master gives that quantity. Keeping
+    strictly below it is conservative by at most one lot if FYERS' figure is already the maximum.
+    """
+    freeze, lot = spec.get("freeze") or 0, spec["lot"]
+    return (freeze - 1) // lot * lot if freeze > lot else None
+
+
+def on_tick(price: float, tick: float) -> bool:
+    return abs(round(price / tick) * tick - price) < 1e-6
+
+
+def round_tick(price: float, tick: float) -> float:
+    return round(round(price / tick) * tick, 2)
+
+
+# Append-only log --------------------------------------------------------------------------------
+class TradeLog:
+    """SQLite order log. Rows can only be added: triggers refuse UPDATE and DELETE."""
+
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS order_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, event TEXT NOT NULL,
+                order_id TEXT, data TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS order_log_no_update BEFORE UPDATE ON order_log
+                BEGIN SELECT RAISE(ABORT, 'the order log is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS order_log_no_delete BEFORE DELETE ON order_log
+                BEGIN SELECT RAISE(ABORT, 'the order log is append-only'); END;
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+
+    def append(self, event: str, order_id: str | None, data: dict, at: float) -> int:
+        with self.lock:
+            cursor = self.db.execute("INSERT INTO order_log(at, event, order_id, data) VALUES (?,?,?,?)",
+                                     (at, event, order_id, json.dumps(data, separators=(",", ":"))))
+            return cursor.lastrowid
+
+    def events(self) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT seq, at, event, order_id, data FROM order_log ORDER BY seq").fetchall()
+        return [{"seq": seq, "at": at, "event": event, "orderId": order_id, "data": json.loads(data)}
+                for seq, at, event, order_id, data in rows]
+
+    def setting(self, key: str, default=None):
+        with self.lock:
+            row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put_setting(self, key: str, value):
+        with self.lock:
+            self.db.execute("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (key, json.dumps(value)))
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+
+# Positions --------------------------------------------------------------------------------------
+def build_positions(trades: list[dict], now: float) -> dict[tuple[str, str], dict]:
+    """Average-cost positions per (symbol, product) from fills in time order.
+
+    A fill that reduces the position realises (price - average) x quantity; one that crosses
+    through zero opens the remainder at its own price.
+    """
+    today = ist_day(now)
+    book: dict[tuple[str, str], dict] = {}
+    for trade in trades:
+        key = (trade["symbol"], trade["productType"])
+        p = book.setdefault(key, {"symbol": trade["symbol"], "productType": trade["productType"], "netQty": 0,
+                                  "avgPrice": 0.0, "realized": 0.0, "realizedToday": 0.0, "buyQty": 0,
+                                  "sellQty": 0, "buyValue": 0.0, "sellValue": 0.0})
+        qty, price, side = trade["qty"], trade["price"], trade["side"]
+        if ist_day(trade["at"]) == today:
+            if side == BUY:
+                p["buyQty"] += qty; p["buyValue"] += qty * price
+            else:
+                p["sellQty"] += qty; p["sellValue"] += qty * price
+        signed = qty * side
+        net = p["netQty"]
+        if net == 0 or (net > 0) == (signed > 0):
+            total = abs(net) + qty
+            p["avgPrice"] = (abs(net) * p["avgPrice"] + qty * price) / total
+            p["netQty"] = net + signed
+            continue
+        closing = min(qty, abs(net))
+        gain = (price - p["avgPrice"]) * closing * (1 if net > 0 else -1)
+        p["realized"] += gain
+        if ist_day(trade["at"]) == today:
+            p["realizedToday"] += gain
+        p["netQty"] = net + signed
+        if p["netQty"] == 0:
+            p["avgPrice"] = 0.0
+        elif (p["netQty"] > 0) != (net > 0):
+            p["avgPrice"] = price          # crossed through zero: the rest is a new position
+    for p in book.values():
+        p["realized"] = round(p["realized"], 2)
+        p["realizedToday"] = round(p["realizedToday"], 2)
+        p["avgPrice"] = round(p["avgPrice"], 4)
+    return book
+
+
+def daily_pnl(trades: list[dict]) -> list[dict]:
+    """Realised profit per IST day (average-cost, before charges), oldest first."""
+    days: dict[int, dict] = {}
+    book: dict[tuple[str, str], list] = {}
+    for trade in trades:
+        key = (trade["symbol"], trade["productType"])
+        net, avg = book.get(key, (0, 0.0))
+        qty, price, side = trade["qty"], trade["price"], trade["side"]
+        day = days.setdefault(ist_day(trade["at"]), {"realized": 0.0, "trades": 0, "turnover": 0.0})
+        day["trades"] += 1
+        day["turnover"] += qty * price
+        signed = qty * side
+        if net == 0 or (net > 0) == (signed > 0):
+            avg = (abs(net) * avg + qty * price) / (abs(net) + qty)
+            net += signed
+        else:
+            closing = min(qty, abs(net))
+            day["realized"] += (price - avg) * closing * (1 if net > 0 else -1)
+            crossed = abs(signed) > abs(net)
+            net += signed
+            avg = price if crossed else (0.0 if net == 0 else avg)
+        book[key] = (net, avg)
+    out = []
+    for number in sorted(days):
+        date = datetime.fromtimestamp(number * 86400, IST).date().isoformat()
+        day = days[number]
+        out.append({"date": date, "realized": round(day["realized"], 2), "trades": day["trades"],
+                    "turnover": round(day["turnover"], 2)})
+    return out
+
+
+# Brokers ----------------------------------------------------------------------------------------
+class Broker:
+    """The interface every order action goes through."""
+
+    mode = "none"
+    watching: set[str] = frozenset()
+
+    def place(self, order: dict) -> dict: raise NotImplementedError
+    def modify(self, order_id: str, changes: dict) -> dict: raise NotImplementedError
+    def cancel(self, order_id: str, reason: str = "Cancelled by user") -> dict: raise NotImplementedError
+    def orders(self) -> list[dict]: return []
+    def trades(self) -> list[dict]: return []
+    def on_quote(self, symbol: str, quote: dict): return None
+    def replay(self, event: dict): return None
+
+
+class NoneBroker(Broker):
+    """Normal mode: no trading. Every order action is refused."""
+
+    def place(self, order):
+        raise TradingDisabled("Trading is off (Normal mode)")
+
+    def modify(self, order_id, changes):
+        raise TradingDisabled("Trading is off (Normal mode)")
+
+    def cancel(self, order_id, reason="Cancelled by user"):
+        raise TradingDisabled("Trading is off (Normal mode)")
+
+
+class PaperBroker(Broker):
+    """A local simulator that applies the exchange's rules and fills limit orders from live ticks.
+
+    Fills: a buy fills when the ask (or, without an ask, the last trade) reaches its limit, at the
+    ask, or at the limit when only the last trade crossed it; sells mirror this with the bid. An
+    optional slippage of N ticks makes the price worse, never past the limit. Queue position,
+    partial fills and price impact are not modelled, so illiquid strikes fill better than they would.
+    State is rebuilt at start-up from the order log; every change is written there first.
+    """
+
+    mode = "paper"
+
+    def __init__(self, record, specs, clock=time.time, slippage=lambda: 0):
+        self.record = record            # record(event, order_id, data) -> appends to the log
+        self.specs = specs              # specs(symbol) -> contract details or None
+        self.clock = clock
+        self.slippage = slippage
+        self._orders: dict[str, dict] = {}
+        self._trades: list[dict] = []
+        self.working: dict[str, list[dict]] = {}   # symbol -> open orders (the tick path reads only this)
+        self.watching: set[str] = set()
+        self.listeners = []
+
+    # Exchange rules -------------------------------------------------------------------------
+    def check(self, order: dict):
+        spec = self.specs(order["symbol"])
+        if not spec:
+            raise OrderRejected(f"No FYERS contract details for {order['symbol']} (symbol master not loaded)")
+        if order["type"] not in (LIMIT, STOP_LIMIT):
+            raise OrderRejected("Only limit orders are allowed; market orders are not allowed for retail algos")
+        if not is_session_time(self.clock()):
+            raise OrderRejected("Market closed: orders are accepted 09:15–15:45 IST on trading days")
+        if spec.get("expiry") and spec["expiry"] < self.clock():
+            raise OrderRejected("Contract has expired")
+        lot, tick = spec["lot"], spec["tick"]
+        if order["qty"] <= 0 or order["qty"] % lot:
+            raise OrderRejected(f"Quantity must be whole lots of {lot}")
+        top = max_order_quantity(spec)
+        if top is not None and order["qty"] > top:
+            raise OrderRejected(f"Quantity {order['qty']} is above the maximum per order ({top}, {top // lot} lots)")
+        for name in ("limitPrice", "stopPrice"):
+            price = order.get(name)
+            if name == "stopPrice" and order["type"] != STOP_LIMIT:
+                continue
+            if price is None or price <= 0:
+                raise OrderRejected(f"{'Limit' if name == 'limitPrice' else 'Trigger'} price is required")
+            if not on_tick(price, tick):
+                raise OrderRejected(f"Price must be in steps of ₹{tick:g}")
+            lower, upper = spec.get("lower"), spec.get("upper")
+            if lower is not None and upper is not None and not lower <= price <= upper:
+                raise OrderRejected(f"Price ₹{price:g} is outside the day's band ₹{lower:g}–₹{upper:g}")
+        if order["type"] == STOP_LIMIT:
+            if order["side"] == BUY and order["stopPrice"] > order["limitPrice"]:
+                raise OrderRejected("A buy stop-limit needs its limit at or above the trigger")
+            if order["side"] == SELL and order["stopPrice"] < order["limitPrice"]:
+                raise OrderRejected("A sell stop-limit needs its limit at or below the trigger")
+
+    # Actions --------------------------------------------------------------------------------
+    def place(self, order: dict) -> dict:
+        quote = order.get("quote")
+        order = {key: value for key, value in order.items() if key != "quote"}
+        try:
+            self.check(order)
+        except OrderRejected as exc:
+            rejected = {**order, "status": REJECTED, "message": str(exc), "filledQty": 0, "tradedPrice": None,
+                        "updatedAt": self.clock()}
+            self._apply("rejected", rejected["id"], {"order": rejected})
+            raise
+        placed = {**order, "status": PENDING, "message": "", "filledQty": 0, "tradedPrice": None,
+                  "triggered": order["type"] == LIMIT, "updatedAt": self.clock()}
+        self._apply("placed", placed["id"], {"order": placed})
+        if quote:
+            self.on_quote(order["symbol"], quote)
+        return self._orders[placed["id"]]
+
+    def modify(self, order_id: str, changes: dict) -> dict:
+        order = self._orders.get(order_id)
+        if not order:
+            raise OrderRejected("Order not found")
+        if order["status"] != PENDING:
+            raise OrderRejected(f"Order is {STATUS[order['status']]}; only pending orders can be modified")
+        trial = {**order, **{k: v for k, v in changes.items() if v is not None}}
+        trial["qty"] = int(trial["qty"])
+        if trial["qty"] <= order["filledQty"]:
+            raise OrderRejected("Quantity must stay above what has filled")
+        self.check(trial)
+        self._apply("modified", order_id, {"limitPrice": trial["limitPrice"], "qty": trial["qty"],
+                                           "stopPrice": trial.get("stopPrice")})
+        return self._orders[order_id]
+
+    def cancel(self, order_id: str, reason: str = "Cancelled by user") -> dict:
+        order = self._orders.get(order_id)
+        if not order:
+            raise OrderRejected("Order not found")
+        if order["status"] != PENDING:
+            raise OrderRejected(f"Order is {STATUS[order['status']]}; only pending orders can be cancelled")
+        self._apply("cancelled", order_id, {"message": reason})
+        return self._orders[order_id]
+
+    def fill_now(self, order: dict, price: float, reason: str) -> dict:
+        """An immediate fill at a known price (intraday square-off); recorded like any order."""
+        placed = {**order, "status": PENDING, "message": reason, "filledQty": 0, "tradedPrice": None,
+                  "triggered": True, "updatedAt": self.clock()}
+        self._apply("placed", placed["id"], {"order": placed})
+        self._fill(self._orders[placed["id"]], price)
+        return self._orders[placed["id"]]
+
+    def orders(self) -> list[dict]:
+        return list(self._orders.values())
+
+    def trades(self) -> list[dict]:
+        return list(self._trades)
+
+    # Ticks ----------------------------------------------------------------------------------
+    def on_quote(self, symbol: str, quote: dict):
+        """Called for each tick of a symbol with open orders: a few comparisons, no I/O unless it fills."""
+        orders = self.working.get(symbol)
+        if not orders:
+            return
+        ltp, bid, ask = _float(quote.get("ltp")), _float(quote.get("bid")), _float(quote.get("ask"))
+        if not ltp or ltp <= 0:
+            return
+        for order in list(orders):
+            side, limit = order["side"], order["limitPrice"]
+            if not order["triggered"]:
+                stop = order["stopPrice"]
+                if (side == BUY and ltp >= stop) or (side == SELL and ltp <= stop):
+                    self._apply("triggered", order["id"], {"ltp": ltp})
+                else:
+                    continue
+            if side == BUY:
+                if ask and ask > 0 and ask <= limit:
+                    price = ask
+                elif ltp <= limit:
+                    price = limit
+                else:
+                    continue
+            else:
+                if bid and bid > 0 and bid >= limit:
+                    price = bid
+                elif ltp >= limit:
+                    price = limit
+                else:
+                    continue
+            self._fill(order, price)
+
+    def _fill(self, order: dict, price: float):
+        spec = self.specs(order["symbol"]) or {"tick": 0.05}
+        tick = spec["tick"]
+        slip = (self.slippage() or 0) * tick
+        if slip:
+            price = min(order["limitPrice"], price + slip) if order["side"] == BUY else max(order["limitPrice"], price - slip)
+        price = round_tick(price, tick)
+        qty = order["qty"] - order["filledQty"]
+        trade_id = f"{order['id']}-T{len([t for t in self._trades if t['orderId'] == order['id']]) + 1}"
+        self._apply("fill", order["id"], {"tradeId": trade_id, "qty": qty, "price": price})
+
+    # State ----------------------------------------------------------------------------------
+    def _apply(self, event: str, order_id: str, data: dict, at: float | None = None, replaying: bool = False):
+        at = self.clock() if at is None else at
+        if not replaying:
+            self.record(event, order_id, data)
+        if event in ("placed", "rejected"):
+            order = dict(data["order"])
+            order.pop("quote", None)
+            self._orders[order_id] = order
+        else:
+            order = self._orders.get(order_id)
+            if order is None:
+                return
+            if event == "modified":
+                order.update({k: v for k, v in data.items() if v is not None})
+            elif event == "cancelled":
+                order["status"] = CANCELLED
+                order["message"] = data.get("message", "")
+            elif event == "triggered":
+                order["triggered"] = True
+            elif event == "fill":
+                qty, price = data["qty"], data["price"]
+                done = order["filledQty"]
+                order["tradedPrice"] = round(((order["tradedPrice"] or 0) * done + price * qty) / (done + qty), 4)
+                order["filledQty"] = done + qty
+                if order["filledQty"] >= order["qty"]:
+                    order["status"] = FILLED
+                self._trades.append({"tradeId": data["tradeId"], "orderId": order_id, "symbol": order["symbol"],
+                                     "side": order["side"], "productType": order["productType"], "qty": qty,
+                                     "price": price, "at": at, "label": order.get("label"),
+                                     "tag": order.get("tag")})
+            order["updatedAt"] = at
+        self._index(order_id)
+        if not replaying:
+            for listener in self.listeners:
+                listener(event, self._orders.get(order_id), data)
+
+    def _index(self, order_id: str):
+        order = self._orders.get(order_id)
+        if order is None:
+            return
+        symbol = order["symbol"]
+        orders = [o for o in self.working.get(symbol, []) if o["id"] != order_id]
+        if order["status"] == PENDING:
+            orders.append(order)
+        if orders:
+            self.working[symbol] = orders
+        else:
+            self.working.pop(symbol, None)
+        self.watching = set(self.working)
+
+    def replay(self, event: dict):
+        if event["event"] in ("placed", "rejected", "modified", "cancelled", "triggered", "fill"):
+            self._apply(event["event"], event["orderId"], event["data"], at=event["at"], replaying=True)
+
+
+# The desk ---------------------------------------------------------------------------------------
+class TradingDesk:
+    """Mode, risk limits and the order log, in front of whichever broker the mode uses."""
+
+    def __init__(self, local: Path, specs=None, quotes=None, spot=None, clock=time.time,
+                 monotonic=time.monotonic, configured: str | None = None):
+        self.local = local
+        self.clock = clock
+        self.monotonic = monotonic
+        self.specs = specs or (lambda symbol: None)
+        self.quotes = quotes or (lambda symbol: None)
+        self.spot = spot or (lambda: None)
+        self.configured = configured or ""          # "live" only from the server config (Stage 2)
+        self.listeners = []
+        self.recent_actions: deque = deque()
+        self.deferred: list[dict] = []
+        self.square_off_day = None
+        self.log: TradeLog | None = None
+        self.mode = "none"
+        self._reset()
+        self.meta_path = local / "trading-mode.json"
+        saved = None
+        try:
+            saved = json.loads(self.meta_path.read_text(encoding="utf-8")).get("mode")
+        except (OSError, ValueError, AttributeError):
+            pass
+        self.set_mode(saved if saved in ("none", "paper") else "none", persist=False)
+
+    # Mode -----------------------------------------------------------------------------------
+    def set_mode(self, mode: str, persist: bool = True):
+        if mode == "live":
+            raise OrderRejected("Live mode is set only in the server's configuration, never from the page")
+        if mode not in ("none", "paper"):
+            raise OrderRejected("Unknown trading mode")
+        if mode == self.mode and (mode == "none" or self.log is not None):
+            return
+        if self.mode == "paper" and mode == "none" and any(o["status"] == PENDING for o in self.broker.orders()):
+            raise OrderRejected("Cancel the open paper orders before switching to Normal mode")
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        self.mode = mode
+        self._reset()
+        if mode == "paper":
+            self.log = TradeLog(self.local / "trading-paper.sqlite3")
+            self.settings.update(self.log.setting("risk", {}) or {})
+            self.kill = bool(self.log.setting("kill", False))
+            broker = PaperBroker(self._record, self.specs, clock=self.clock,
+                                 slippage=lambda: self.settings.get("slippageTicks", 0))
+            for event in self.log.events():
+                broker.replay(event)
+                self._replay(event)
+            broker.listeners.append(self._broker_event)
+            self.broker = broker
+        if persist:
+            self.local.mkdir(parents=True, exist_ok=True)
+            self.meta_path.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+        self._changed("mode")
+
+    def _reset(self):
+        self.broker: Broker = NoneBroker()
+        self.clients: dict[str, str] = {}
+        self.rejects: list[dict] = []
+        self.plans: dict[str, dict] = {}
+        self.deferred = []
+        self.kill = False
+        self.loss_lock_day = None
+        self.counter = 0
+        self.settings = dict(DEFAULT_SETTINGS)
+
+    def _record(self, event: str, order_id: str | None, data: dict):
+        if self.log is not None:
+            self.log.append(event, order_id, data, self.clock())
+
+    def _replay(self, event: dict):
+        name, data = event["event"], event["data"]
+        if name in ("placed", "rejected", "reject"):
+            order = data["order"]
+            if order.get("clientId"):
+                self.clients[order["clientId"]] = order["id"]
+            self.counter = max(self.counter, _order_number(order["id"]))
+            if name == "reject":
+                self.rejects.append(order)
+        elif name == "plan":
+            self.plans[event["orderId"]] = data
+        elif name == "plan-done":
+            self.plans.pop(event["orderId"], None)
+
+    # Listeners ------------------------------------------------------------------------------
+    def _changed(self, reason: str):
+        for listener in self.listeners:
+            listener(reason)
+
+    def _broker_event(self, event: str, order: dict | None, data: dict):
+        if event == "fill" and order is not None:
+            self._after_fill(order)
+        self._changed(event)
+
+    # Ticks ----------------------------------------------------------------------------------
+    @property
+    def watching(self) -> set[str]:
+        return self.broker.watching
+
+    def on_quote(self, symbol: str, quote: dict):
+        self.broker.on_quote(symbol, quote)
+
+    def symbols(self) -> set[str]:
+        """Contracts the market socket must stream: open orders and open positions."""
+        if self.mode == "none":
+            return set()
+        held = {key[0] for key, p in build_positions(self.broker.trades(), self.clock()).items() if p["netQty"]}
+        return set(self.broker.watching) | held
+
+    # Orders ---------------------------------------------------------------------------------
+    def _rate_ok(self) -> bool:
+        now = self.monotonic()
+        while self.recent_actions and self.recent_actions[0] <= now - 1:
+            self.recent_actions.popleft()
+        if len(self.recent_actions) >= ORDER_RATE_PER_SECOND:
+            return False
+        self.recent_actions.append(now)
+        return True
+
+    def _new_id(self) -> str:
+        self.counter += 1
+        stamp = datetime.fromtimestamp(self.clock(), IST).strftime("%y%m%d")
+        return f"{'PP' if self.mode == 'paper' else 'LV'}{stamp}-{self.counter:05d}"
+
+    def place(self, request: dict) -> dict:
+        """Validate, risk-check and send one order. A repeated clientId returns the first result."""
+        if self.mode == "none":
+            raise TradingDisabled("Trading is off (Normal mode)")
+        client = str(request.get("clientId") or "").strip()[:64]
+        if not client:
+            raise OrderRejected("clientId is required (it stops a double-click sending an order twice)")
+        if client in self.clients:
+            existing = self.find(self.clients[client])
+            return {**(existing or {}), "duplicate": True}
+        order = self._clean(request)
+        order["id"] = self._new_id()
+        order["clientId"] = client
+        self.clients[client] = order["id"]
+        try:
+            if not self._rate_ok():
+                raise OrderRejected(f"Order rate limit: at most {ORDER_RATE_PER_SECOND} order actions a second")
+            self._risk(order)
+        except OrderRejected as exc:
+            self._reject(order, str(exc))
+            raise
+        plan = request.get("exits")
+        sent = self.broker.place({**order, "quote": self.quotes(order["symbol"])})
+        if plan and sent["status"] != REJECTED:
+            self.plans[order["id"]] = plan
+            self._record("plan", order["id"], plan)
+            if sent["status"] == FILLED:
+                self._after_fill(sent)
+        self._changed("place")
+        return sent
+
+    def _reject(self, order: dict, reason: str):
+        rejected = {**order, "status": REJECTED, "message": reason, "filledQty": 0, "tradedPrice": None,
+                    "updatedAt": self.clock(), "source": "desk"}
+        self.rejects.append(rejected)
+        self._record("reject", order["id"], {"order": rejected})
+        self._changed("reject")
+
+    def _clean(self, request: dict) -> dict:
+        symbol = str(request.get("symbol") or "")
+        if not symbol.startswith("NSE:NIFTY"):
+            raise OrderRejected("Only NIFTY options and futures can be traded here")
+        side = request.get("side")
+        side = BUY if side in (1, "1", "BUY", "buy") else SELL if side in (-1, "-1", "SELL", "sell") else None
+        if side is None:
+            raise OrderRejected("Side must be BUY or SELL")
+        kind = request.get("type", LIMIT)
+        kind = {"LIMIT": LIMIT, "SL": STOP_LIMIT, "STOP_LIMIT": STOP_LIMIT, "MARKET": 2, "SL-M": 3}.get(kind, kind)
+        try:
+            kind = int(kind)
+            qty = int(request.get("qty"))
+        except (TypeError, ValueError) as exc:
+            raise OrderRejected("Quantity must be a whole number") from exc
+        if kind in (2, 3):
+            raise OrderRejected("Market orders are not allowed for retail algos; use a limit price")
+        product = request.get("productType") or "INTRADAY"
+        if product not in PRODUCTS:
+            raise OrderRejected("Product type must be INTRADAY or MARGIN")
+        limit, stop = _float(request.get("limitPrice")), _float(request.get("stopPrice"))
+        spec = self.specs(symbol) or {}
+        exits = request.get("exits")
+        if exits is not None:
+            exits = self._clean_exits(exits, side, limit, spec.get("tick", 0.05))
+            request["exits"] = exits
+        return {"symbol": symbol, "side": side, "type": kind, "qty": qty, "limitPrice": limit,
+                "stopPrice": stop if kind == STOP_LIMIT else None, "productType": product,
+                "label": spec.get("label") or symbol, "lot": spec.get("lot"), "placedAt": self.clock(),
+                "tag": str(request.get("tag") or "")[:40] or None,
+                "parent": request.get("parent"), "role": request.get("role")}
+
+    @staticmethod
+    def _clean_exits(exits, side, limit, tick):
+        if not isinstance(exits, dict):
+            raise OrderRejected("Exit plan must have stopLoss and/or target")
+        stop, target = _float(exits.get("stopLoss")), _float(exits.get("target"))
+        if stop is None and target is None:
+            return None
+        for name, price in (("Stop-loss", stop), ("Target", target)):
+            if price is not None and (price <= 0 or not on_tick(price, tick)):
+                raise OrderRejected(f"{name} must be a positive price in steps of ₹{tick:g}")
+        if limit is not None:
+            if stop is not None and ((side == BUY and stop >= limit) or (side == SELL and stop <= limit)):
+                raise OrderRejected(f"Stop-loss must be {'below' if side == BUY else 'above'} the limit price")
+            if target is not None and ((side == BUY and target <= limit) or (side == SELL and target >= limit)):
+                raise OrderRejected(f"Target must be {'above' if side == BUY else 'below'} the limit price")
+        return {"stopLoss": stop, "target": target}
+
+    def find(self, order_id: str) -> dict | None:
+        for order in self.broker.orders():
+            if order["id"] == order_id:
+                return order
+        return next((order for order in self.rejects if order["id"] == order_id), None)
+
+    def modify(self, order_id: str, changes: dict) -> dict:
+        if self.mode == "none":
+            raise TradingDisabled("Trading is off (Normal mode)")
+        if not self._rate_ok():
+            raise OrderRejected(f"Order rate limit: at most {ORDER_RATE_PER_SECOND} order actions a second")
+        clean = {"limitPrice": _float(changes.get("limitPrice")), "stopPrice": _float(changes.get("stopPrice"))}
+        if changes.get("qty") not in (None, ""):
+            try:
+                clean["qty"] = int(changes["qty"])
+            except (TypeError, ValueError) as exc:
+                raise OrderRejected("Quantity must be a whole number") from exc
+        order = self.find(order_id)
+        if order and "qty" in clean:
+            spec = self.specs(order["symbol"]) or {}
+            lots = clean["qty"] / (spec.get("lot") or 1)
+            if lots > self.settings["maxLotsPerOrder"]:
+                raise OrderRejected(f"Risk: {lots:g} lots is above the limit of {self.settings['maxLotsPerOrder']} per order")
+        result = self.broker.modify(order_id, clean)
+        self._changed("modify")
+        return result
+
+    def cancel(self, order_id: str, reason: str = "Cancelled by user") -> dict:
+        if self.mode == "none":
+            raise TradingDisabled("Trading is off (Normal mode)")
+        if not self._rate_ok():
+            raise OrderRejected(f"Order rate limit: at most {ORDER_RATE_PER_SECOND} order actions a second")
+        result = self.broker.cancel(order_id, reason)
+        self._changed("cancel")
+        return result
+
+    # Risk -----------------------------------------------------------------------------------
+    def positions(self) -> dict[tuple[str, str], dict]:
+        return build_positions(self.broker.trades(), self.clock())
+
+    def _reducing(self, order: dict, book) -> bool:
+        held = book.get((order["symbol"], order["productType"]))
+        net = held["netQty"] if held else 0
+        return net != 0 and (net > 0) != (order["side"] > 0) and order["qty"] <= abs(net)
+
+    def day_pnl(self, book=None) -> float:
+        """Today's realised plus open (unrealised at the last price) profit, before charges."""
+        book = self.positions() if book is None else book
+        total = 0.0
+        for p in book.values():
+            total += p["realizedToday"]
+            if p["netQty"]:
+                ltp = _float((self.quotes(p["symbol"]) or {}).get("ltp"))
+                if ltp:
+                    total += (ltp - p["avgPrice"]) * p["netQty"]
+        return round(total, 2)
+
+    def loss_locked(self, book=None) -> bool:
+        if self.loss_lock_day == ist_day(self.clock()):
+            return True
+        limit = self.settings.get("maxDailyLoss") or 0
+        if limit and self.day_pnl(book) <= -limit:
+            self.loss_lock_day = ist_day(self.clock())
+            self._record("loss-limit", None, {"pnl": self.day_pnl(book), "limit": limit})
+            return True
+        return False
+
+    def _risk(self, order: dict):
+        book = self.positions()
+        reducing = self._reducing(order, book)
+        if order.get("role") in ("target", "stop", "square-off") or not order.get("lot"):
+            return            # exits the desk itself places; an unknown contract is refused by the broker
+        if self.kill and not reducing:
+            raise OrderRejected("Risk: the kill switch is on; only orders that reduce a position are allowed")
+        if self.loss_locked(book) and not reducing:
+            raise OrderRejected(f"Risk: today's loss has reached the ₹{self.settings['maxDailyLoss']:,.0f} limit")
+        lot = order.get("lot") or 1
+        lots = order["qty"] / lot
+        if lots > self.settings["maxLotsPerOrder"]:
+            raise OrderRejected(f"Risk: {lots:g} lots is above the limit of {self.settings['maxLotsPerOrder']} per order")
+        if reducing:
+            return
+        held = (order["symbol"], order["productType"]) in book and book[(order["symbol"], order["productType"])]["netQty"]
+        if not held:
+            open_count = sum(1 for p in book.values() if p["netQty"] and not self._expired(p["symbol"]))
+            if open_count >= self.settings["maxOpenPositions"]:
+                raise OrderRejected(f"Risk: {open_count} open positions; the limit is {self.settings['maxOpenPositions']}")
+        funds = self.funds(book)
+        need = self.margin(order)
+        if need is not None and need > funds["available"]:
+            raise OrderRejected(f"Insufficient funds: needs about ₹{need:,.0f}, ₹{funds['available']:,.0f} available")
+
+    def _expired(self, symbol: str) -> bool:
+        spec = self.specs(symbol) or {}
+        return bool(spec.get("expiry")) and spec["expiry"] < self.clock()
+
+    def margin(self, order: dict) -> float | None:
+        """Approximate margin: premium for bought options; 12% of the notional for short options and futures."""
+        price = order.get("limitPrice")
+        if not price:
+            return None
+        option = order["symbol"].endswith(("CE", "PE"))
+        if option and order["side"] == BUY:
+            return round(price * order["qty"], 2)
+        base = _float(self.spot()) if option else price
+        return round((base or price) * order["qty"] * SHORT_MARGIN_RATE, 2) if base or price else None
+
+    def funds(self, book=None) -> dict:
+        book = self.positions() if book is None else book
+        realized = sum(p["realized"] for p in book.values())
+        used = 0.0
+        for p in book.values():
+            if p["netQty"] and not self._expired(p["symbol"]):
+                used += self.margin({"symbol": p["symbol"], "side": BUY if p["netQty"] > 0 else SELL,
+                                     "qty": abs(p["netQty"]), "limitPrice": p["avgPrice"]}) or 0
+        for order in self.broker.orders():
+            if order["status"] == PENDING and not self._reducing(order, book):
+                used += self.margin({**order, "qty": order["qty"] - order["filledQty"]}) or 0
+        capital = float(self.settings["capital"])
+        return {"capital": capital, "realized": round(realized, 2), "used": round(used, 2),
+                "available": round(capital + realized - used, 2), "approximate": True}
+
+    def set_kill(self, on: bool) -> dict:
+        if self.mode == "none":
+            raise TradingDisabled("Trading is off (Normal mode)")
+        self.kill = bool(on)
+        self.log.put_setting("kill", self.kill)
+        self._record("kill", None, {"on": self.kill})
+        cancelled = []
+        if self.kill:
+            book = self.positions()
+            for order in self.broker.orders():
+                if order["status"] == PENDING and not self._reducing(order, book):
+                    self.broker.cancel(order["id"], "Kill switch")
+                    cancelled.append(order["id"])
+        self._changed("kill")
+        return {"kill": self.kill, "cancelled": cancelled}
+
+    def update_settings(self, changes: dict) -> dict:
+        if self.mode == "none":
+            raise TradingDisabled("Trading is off (Normal mode)")
+        updated = dict(self.settings)
+        for key, (low, high) in SETTING_LIMITS.items():
+            if key not in changes or changes[key] in (None, ""):
+                continue
+            value = _float(changes[key])
+            if value is None or not low <= value <= high:
+                raise OrderRejected(f"{key} must be between {low:g} and {high:g}")
+            updated[key] = int(value) if key in ("maxLotsPerOrder", "maxOpenPositions", "slippageTicks") else value
+        if "confirm" in changes:
+            updated["confirm"] = bool(changes["confirm"])
+        self.settings = updated
+        self.log.put_setting("risk", updated)
+        self._record("settings", None, updated)
+        self._changed("settings")
+        return updated
+
+    # Exit orders (stop-loss / target) and square-off ---------------------------------------
+    def _after_fill(self, order: dict):
+        if order["status"] == FILLED and order["id"] in self.plans:
+            plan = self.plans.pop(order["id"])
+            self._record("plan-done", order["id"], {})
+            spec = self.specs(order["symbol"]) or {"tick": 0.05}
+            side = -order["side"]
+            group = f"oco-{order['id']}"
+            if plan.get("target") is not None:
+                self._send_auto({"symbol": order["symbol"], "side": side, "type": LIMIT, "qty": order["qty"],
+                                 "limitPrice": plan["target"], "productType": order["productType"],
+                                 "parent": group, "role": "target"})
+            if plan.get("stopLoss") is not None:
+                trigger = plan["stopLoss"]
+                buffer = max(spec["tick"], trigger * STOP_LIMIT_BUFFER)
+                limit = round_tick(max(spec["tick"], trigger - buffer) if side == SELL else trigger + buffer, spec["tick"])
+                self._send_auto({"symbol": order["symbol"], "side": side, "type": STOP_LIMIT, "qty": order["qty"],
+                                 "limitPrice": limit, "stopPrice": trigger, "productType": order["productType"],
+                                 "parent": group, "role": "stop"})
+        parent = order.get("parent")
+        if order["status"] == FILLED and parent and str(parent).startswith("oco-") and order.get("role") in ("target", "stop"):
+            for other in self.broker.orders():
+                if other.get("parent") == parent and other["id"] != order["id"] and other["status"] == PENDING:
+                    self.broker.cancel(other["id"], f"{'Target' if order['role'] == 'target' else 'Stop-loss'} filled (OCO)")
+
+    def _send_auto(self, request: dict):
+        """An order the desk places itself: it waits for the rate cap instead of being refused."""
+        request = {**request, "clientId": f"auto-{request['role']}-{request['parent']}-{self.counter + 1}"}
+        if not self._rate_ok():
+            self.deferred.append(request)
+            return
+        self._place_auto(request)
+
+    def _place_auto(self, request: dict):
+        try:
+            order = self._clean(request)
+            order["id"] = self._new_id()
+            order["clientId"] = request["clientId"]
+            self.clients[order["clientId"]] = order["id"]
+            self.broker.place({**order, "quote": self.quotes(order["symbol"])})
+        except OrderRejected:
+            pass                                       # recorded as a rejected order by the broker
+
+    def housekeeping(self):
+        """Called about twice a second from the collector: deferred exit orders, loss limit, square-off."""
+        if self.mode == "none":
+            return
+        while self.deferred and self._rate_ok():
+            self._place_auto(self.deferred.pop(0))
+        now = self.clock()
+        day = ist_day(now)
+        if self.square_off_day != day and is_session_time(now) and minute_of_day(now) >= SQUARE_OFF_MINUTE:
+            self.square_off_day = day
+            self.square_off("Intraday square-off 15:20")
+
+    def square_off(self, reason: str):
+        """Cancel open INTRADAY orders and close INTRADAY positions at the last traded price."""
+        for order in self.broker.orders():
+            if order["status"] == PENDING and order["productType"] == "INTRADAY":
+                self.broker.cancel(order["id"], reason)
+        for (symbol, product), p in self.positions().items():
+            if product != "INTRADAY" or not p["netQty"]:
+                continue
+            ltp = _float((self.quotes(symbol) or {}).get("ltp"))
+            if not ltp:
+                continue
+            spec = self.specs(symbol) or {}
+            order = {"id": self._new_id(), "clientId": f"square-off-{symbol}-{self.counter}", "symbol": symbol,
+                     "side": SELL if p["netQty"] > 0 else BUY, "type": LIMIT, "qty": abs(p["netQty"]),
+                     "limitPrice": ltp, "stopPrice": None, "productType": product, "label": spec.get("label") or symbol,
+                     "lot": spec.get("lot"), "placedAt": self.clock(), "role": "square-off", "parent": None, "tag": None}
+            if isinstance(self.broker, PaperBroker):
+                self.broker.fill_now(order, ltp, reason)
+        self._changed("square-off")
+
+    def exit_orders(self, symbol: str | None = None, product: str | None = None) -> list[dict]:
+        """Limit orders that close open positions at the bid (longs) or ask (shorts), else the LTP."""
+        requests = []
+        for (sym, prod), p in self.positions().items():
+            if not p["netQty"] or (symbol and sym != symbol) or (product and prod != product):
+                continue
+            quote = self.quotes(sym) or {}
+            spec = self.specs(sym) or {"tick": 0.05}
+            long = p["netQty"] > 0
+            price = _float(quote.get("bid" if long else "ask")) or _float(quote.get("ltp"))
+            if not price:
+                continue
+            requests.append({"symbol": sym, "side": SELL if long else BUY, "type": LIMIT, "qty": abs(p["netQty"]),
+                             "limitPrice": round_tick(price, spec["tick"]), "productType": prod})
+        return requests
+
+    # Views ----------------------------------------------------------------------------------
+    def snapshot(self) -> dict:
+        """What the page needs: mode, limits, today's orders and trades, positions and funds."""
+        if self.mode == "none":
+            return {"mode": "none", "configured": self.configured or None}
+        now = self.clock()
+        today = ist_day(now)
+        book = self.positions()
+        orders = [o for o in self.broker.orders() + self.rejects
+                  if ist_day(o.get("updatedAt") or o.get("placedAt") or 0) == today or o["status"] == PENDING]
+        orders.sort(key=lambda o: o.get("placedAt") or 0, reverse=True)
+        positions = [{**p, "label": (self.specs(p["symbol"]) or {}).get("label") or p["symbol"],
+                      "lot": (self.specs(p["symbol"]) or {}).get("lot"), "expired": self._expired(p["symbol"])}
+                     for p in book.values() if p["netQty"] or p["realizedToday"] or p["buyQty"] or p["sellQty"]]
+        trades = [t for t in self.broker.trades() if ist_day(t["at"]) == today]
+        return {"mode": self.mode, "configured": self.configured or None, "settings": self.settings,
+                "kill": self.kill, "lossLocked": self.loss_locked(book), "rateLimit": ORDER_RATE_PER_SECOND,
+                "orders": [_public(o) for o in orders[:300]], "positions": positions,
+                "trades": sorted(trades, key=lambda t: t["at"], reverse=True),
+                "funds": self.funds(book), "dayPnl": self.day_pnl(book),
+                "openOrders": sum(1 for o in orders if o["status"] == PENDING),
+                "openPositions": sum(1 for p in positions if p["netQty"])}
+
+    def history(self) -> dict:
+        trades = self.broker.trades()
+        return {"mode": self.mode, "days": daily_pnl(trades), "trades": sorted(trades, key=lambda t: t["at"], reverse=True)[:2000]}
+
+
+def _order_number(order_id: str) -> int:
+    try:
+        return int(str(order_id).rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _public(order: dict) -> dict:
+    status = order["status"]
+    name = STATUS.get(status, "pending")
+    if status == PENDING and order.get("filledQty"):
+        name = "partial"
+    if status == PENDING and order.get("type") == STOP_LIMIT and not order.get("triggered"):
+        name = "trigger pending"
+    return {**order, "statusName": name}

@@ -37,16 +37,17 @@ test('order charges match the collector\'s formula', () => {
 test('a trigger (stop-limit) ticket: auto limit, FYERS trigger rule, request', () => {
   const quote = { bid: 99.9, ltp: 100, ask: 100.1 };
   const ticket = { ...newTicket({ symbol: CE, label: 'x', side: 'BUY' }), spec, orderType: 'SL', trigger: '105' };
-  assert.equal(autoLimit(ticket), 105.55);                         // 0.5% above, rounded to the tick
-  assert.equal(autoLimit({ ...ticket, trigger: '20' }), 20.25);    // at least 5 ticks
-  assert.equal(autoLimit({ ...ticket, side: 'SELL', trigger: '95' }), 94.5);
+  assert.equal(autoLimit(ticket), 105.15);                         // 0.15% above, to the nearest tick
+  assert.equal(autoLimit({ ...ticket, trigger: '170' }), 170.25);
+  assert.equal(autoLimit({ ...ticket, trigger: '20' }), 20.1);     // at least 2 ticks
+  assert.equal(autoLimit({ ...ticket, side: 'SELL', trigger: '95' }), 94.85);
   const preview = ticketPreview(ticket, quote, 25000, RATES);
-  assert.equal(preview.price, 105.55);
+  assert.equal(preview.price, 105.15);
   assert.equal(preview.entry, 105);
   assert.ok(preview.charges > 0 && preview.breakeven > 105);
   assert.equal(ticketProblem(ticket, quote, preview), '');
   const request = ticketRequest(ticket, quote);
-  assert.deepEqual({ type: request.type, stopPrice: request.stopPrice, limitPrice: request.limitPrice }, { type: 'SL', stopPrice: 105, limitPrice: 105.55 });
+  assert.deepEqual({ type: request.type, stopPrice: request.stopPrice, limitPrice: request.limitPrice }, { type: 'SL', stopPrice: 105, limitPrice: 105.15 });
   const below = { ...ticket, trigger: '99' };
   assert.match(ticketProblem(below, quote, ticketPreview(below, quote)), /buy trigger must be above the last price/);
   const typed = { ...ticket, limitEdited: true, price: '104' };
@@ -55,7 +56,7 @@ test('a trigger (stop-limit) ticket: auto limit, FYERS trigger rule, request', (
   const html = renderTicket(ticket, { trading: paper(), quote, spot: 25000 });
   assert.match(html, /data-action="ticket-type" data-value="SL" class="active"/);
   assert.match(html, /data-ticket-field="trigger" value="105"/);
-  assert.match(html, /data-ticket-field="price" value="105.55"/);
+  assert.match(html, /data-ticket-field="price" value="105.15"/);
   assert.match(html, /Place buy trigger order/);
 });
 
@@ -64,7 +65,7 @@ test('the ticket lists open positions with Exit and open orders with Cancel', ()
   const book = renderTicketBook(trading, { [CE]: { ltp: 110 } }, CE);
   assert.match(book, /book-row current" data-position="NSE:NIFTY26D2225000CE\|INTRADAY"/);
   assert.match(book, /\+65<\/span> @ ₹100.00/);
-  assert.match(book, /data-pnl title="Net of today's charges">\+₹520.00/);
+  assert.match(book, /data-pnl title="Net \(\+₹520.00 − ₹0.00\): gross − today's charges">\+₹520.00/);
   assert.match(book, /data-action="trade-exit" data-symbol="NSE:NIFTY26D2225000CE" data-product="INTRADAY"/);
   assert.match(book, /OPEN ORDERS.*trg ₹105.00 lmt ₹106.00.*data-action="order-cancel" data-id="PP-2"/s);
   assert.match(renderTicketBook(paper({ positions: [] }), {}, CE), /No open positions/);
@@ -81,6 +82,7 @@ test('the top strip is hidden in Normal mode and summarises Paper mode', () => {
   assert.doesNotMatch(strip, /data-action="trade-kill"/);         // the kill switch lives on the Trades page only
   assert.match(strip, /<b class="trade-mode">PAPER<\/b>/);
   assert.match(strip, /P&amp;L <b class="positive" data-strip-pnl>\+₹1,170<\/b>/);
+  assert.match(strip, /data-strip-pnl>\+₹1,170<\/b> <small class="pnl-parts" data-pnl-parts="0"[^>]*>\(\+₹1,170 − ₹0\)<\/small>/);
   assert.match(strip, /1 open · 2 orders/);
   assert.match(tradeStrip(paper({ kill: true }), {}), /<b class="strip-kill"[^>]*>.* KILL<\/b>/);
   assert.doesNotMatch(tradeStrip(paper({ kill: true }), {}), /data-action/);
@@ -91,8 +93,18 @@ test('the top strip is hidden in Normal mode and summarises Paper mode', () => {
   assert.match(tradeStrip({ ...paper(), mode: 'live' }, {}), /trade-strip live.*LIVE/);
 });
 
+test('a new ticket starts as a trigger order on Margin', () => {
+  const ticket = newTicket({ symbol: CE, label: 'x', side: 'BUY' });
+  assert.equal(ticket.orderType, 'SL');
+  assert.equal(ticket.product, 'MARGIN');
+  const html = renderTicket({ ...ticket, spec }, { trading: paper(), quote: { bid: 99, ltp: 100, ask: 101 }, spot: 25000 });
+  assert.match(html, /data-action="ticket-type" data-value="SL" class="active"/);
+  assert.match(html, /data-action="ticket-product" data-value="MARGIN" class="active"/);
+  assert.match(html, /data-ticket-field="trigger" value=""/);
+});
+
 test('the ticket sends whole lots at a tick-rounded limit with its exits', () => {
-  const ticket = { ...newTicket({ symbol: CE, label: 'x', side: 'BUY' }), spec, lots: '2', stopLoss: '90', target: '130' };
+  const ticket = { ...newTicket({ symbol: CE, label: 'x', side: 'BUY' }), spec, orderType: 'LIMIT', product: 'INTRADAY', lots: '2', stopLoss: '90', target: '130' };
   const quote = { bid: 99.92, ltp: 100, ask: 100.13 };
   assert.equal(ticket.priceMode, 'ask');
   assert.equal(ticketPrice(ticket, quote), 100.15);
@@ -113,7 +125,7 @@ test('the ticket sends whole lots at a tick-rounded limit with its exits', () =>
 });
 
 test('the ticket drawer: paper and live variants, confirmation', () => {
-  const ticket = { ...newTicket({ symbol: CE, label: spec.label, side: 'SELL' }), spec };
+  const ticket = { ...newTicket({ symbol: CE, label: spec.label, side: 'SELL' }), spec, orderType: 'LIMIT' };
   const html = renderTicket(ticket, { trading: paper(), quote: { bid: 99, ltp: 100, ask: 101 }, spot: 25000 });
   assert.match(html, /class="detail-drawer order-ticket paper sell"/);
   assert.match(html, /Lot 65 · tick ₹0.05 · max 26 lots per order · band ₹0.05–₹900.00/);
@@ -137,7 +149,8 @@ test('the Trades page: Normal-mode switch, tabs, positions, orders, risk', () =>
   assert.match(page, /data-position="NSE:NIFTY26D2225000CE\|INTRADAY"/);
   assert.match(page, /data-pnl><b>\+₹520.00<\/b>/);
   assert.match(page, /<th>CHARGES<\/th><th>NET P&amp;L<\/th>/);
-  assert.match(page, /TODAY'S NET P&amp;L/);
+  assert.match(page, /TODAY'S NET P&amp;L<\/span><b class="positive" data-summary-pnl>\+₹520.00<\/b><small class="pnl-parts" data-pnl-parts="2"[^>]*>\(\+₹520.00 − ₹0.00\)/);
+  assert.match(page, /data-total-pnl>\+₹520.00<\/b> <small class="pnl-parts" data-pnl-parts="2"[^>]*>\(\+₹520.00 − ₹0.00\)/);
   assert.match(page, /class="kill-button compact " data-action="trade-kill" data-value="on" data-arm="1"/);
   assert.match(page, /data-action="trade-exit" data-symbol="NSE:NIFTY26D2225000CE" data-product="INTRADAY"/);
   const orders = renderTradesPage({ trading: paper({ openOrders: 1, orders: [
@@ -150,7 +163,7 @@ test('the Trades page: Normal-mode switch, tabs, positions, orders, risk', () =>
   assert.match(risk, /data-action="trade-kill" data-value="off"/);
   assert.match(risk, /data-risk-field="maxDailyLoss" value="10000"/);
   const pnl = renderTradesPage({ trading: paper(), tab: 'pnl', history: { days: [{ date: '2026-12-15', realized: 1000, trades: 2, turnover: 1, charges: 60, net: 940 }, { date: '2026-12-16', realized: -400, trades: 2, turnover: 1, charges: 50, net: -450 }] } });
-  assert.match(pnl, /2 trading days · 1 green · net <b class="positive">\+₹490.00<\/b> <small>gross \+₹600.00 · charges ₹110.00<\/small>/);
+  assert.match(pnl, /2 trading days · 1 green · net <b class="positive">\+₹490.00<\/b> <small class="pnl-parts" title="Gross P&amp;L − charges">\(\+₹600.00 − ₹110.00\)<\/small>/);
   assert.match(pnl, /<th>GROSS<\/th><th>CHARGES<\/th><th>NET<\/th><th>CUMULATIVE NET<\/th>/);
   assert.match(pnl, /never enter live history or the trade journal/);
 });
@@ -229,4 +242,14 @@ test('chart trade lines: a line with a label inside the range, an edge label wit
   assert.equal(drawn, 3);
   assert.deepEqual(texts, ['LONG 65 @ 100.00 · +₹520 net', '▲ TGT 65 @ 130.00', '▼ SL 65 @ 70.00']);
   assert.equal(strokes.length, 1);                                  // only the visible price gets a line
+  // A closable position line gets a ✕ box after its label, reported as a hit area; armed, it reads EXIT? ✕.
+  const hits = [];texts.length = 0;
+  drawTradeLines({ ...ctx, strokeRect() {} }, plot, yOf, [{ price: 100, label: 'LONG', color: '#34bfa4', close: { symbol: CE, productType: 'MARGIN' } }], hits);
+  assert.deepEqual(texts, ['LONG', '✕']);
+  assert.equal(hits.length, 1);
+  assert.deepEqual(hits[0].close, { symbol: CE, productType: 'MARGIN' });
+  assert.equal(hits[0].x + hits[0].w, plot.x + plot.w - 4);         // right-aligned beside the axis
+  texts.length = 0;
+  drawTradeLines({ ...ctx, strokeRect() {} }, plot, yOf, [{ price: 100, label: 'LONG', color: '#34bfa4', close: { armed: true } }], []);
+  assert.deepEqual(texts, ['LONG', 'EXIT? ✕']);
 });

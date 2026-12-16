@@ -233,3 +233,7 @@ tr:hover .trade-hover,.watch-row:hover .trade-hover,.trade-hover:focus-within{vi
 .ticket-book{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}.book-head{display:flex;justify-content:space-between;align-items:center;margin:4px 0 6px}.book-link{font-size:11px;color:var(--accent)}.book-row{display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:10px;padding:7px 8px;border:1px solid var(--line);border-radius:6px;margin-bottom:6px;background:var(--surface-low)}.book-row.current{border-color:color-mix(in srgb,var(--amber) 60%,transparent)}.book-row b{font-size:12px}.book-row small{display:block;font-size:10.5px;color:var(--muted);margin-top:2px;font-variant-numeric:tabular-nums}.book-figures{text-align:right;font-variant-numeric:tabular-nums}.book-figures b{font-size:12.5px}.book-empty{font-size:12px;color:var(--muted2);margin:4px 0}.book-row .order-status{font-size:10px}
 .kill-button.compact{height:30px;padding:0 12px;font-size:11px}
 .order-ticket .ticket-field{min-width:0}.order-ticket .ticket-field input{width:100%;min-width:0;box-sizing:border-box}.order-ticket{overflow-x:hidden}
+.pnl-parts{font-size:10px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.trade-strip .pnl-parts{font-size:10px}
+.summary-strip .pnl-parts{font-size:11px}
+@media(max-width:1180px){.trade-strip .pnl-parts{display:none}}

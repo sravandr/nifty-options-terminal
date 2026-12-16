@@ -18,7 +18,7 @@ import { defaultIndicatorSettings } from './indicators.js';
 import { PROFILE_COMPARISONS, spotProfileSettings, setSpotProfileSettings, spotProfileSnapshot } from './oi-profile.js';
 import { createNewsController, renderNewsPage } from './news.js';
 import { healthPill, healthPanel } from './health.js';
-import { tradingOf, tradingOn, tradeStrip, modeSwitch, tradeButtons, newTicket, renewTicketId, renderTicket, renderTicketPreview, ticketPreview, ticketRequest, ticketPrice, renderTradesPage, livePositions, dayPnl, dayGross, renderTicketBook, ticketProblem, autoLimit, roundTick, TRADE_TABS } from './trading.js';
+import { tradingOf, tradingOn, tradeStrip, modeSwitch, tradeButtons, newTicket, renewTicketId, renderTicket, renderTicketPreview, ticketPreview, ticketRequest, ticketPrice, renderTradesPage, livePositions, dayPnl, dayGross, dayCharges, pnlParts, renderTicketBook, ticketProblem, autoLimit, roundTick, TRADE_TABS } from './trading.js';
 
 const icons={
   terminal:'<path d="M3 3v18h18"/><path d="m6 15 4-4 3 2 5-7"/>',chain:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16m6-16v16"/>',gex:'<path d="M3 20V4h18"/><path d="M6 15h3v-5H6zM11 17h3V7h-3zM16 13h3V5h-3z"/>',analytics:'<path d="M4 20V9m6 11V4m6 16v-8m4 8V7"/>',strategies:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',news:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h6M7 12h4M7 16h4m4-8h3v8h-3z"/>',watchlist:'<path d="M5 4h14v16l-7-4-7 4z"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',moon:'<path d="M20 15.4A8 8 0 0 1 8.6 4 8 8 0 1 0 20 15.4z"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',cross:'<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',close:'<path d="M18 6 6 18M6 6l12 12"/>',expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',pin:'<path d="M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7"/>',chevron:'<path d="m6 9 6 6 6-6"/>',left:'<path d="m15 18-6-6 6-6"/>',right:'<path d="m9 18 6-6-6-6"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
@@ -663,7 +663,8 @@ function chartTradeLines(inst){
   if(!symbol)return [];
   const lines=[],money=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}`;
   for(const p of livePositions(trading,feed.quotes||{}))if(p.symbol===symbol&&p.netQty)
-    lines.push({price:p.avgPrice,strong:true,color:p.pnl>=0?'#34bfa4':'#e07883',label:`${p.netQty>0?'LONG':'SHORT'} ${Math.abs(p.netQty)} @ ${fmt(p.avgPrice)} · ${money(p.pnl)} net`});
+    lines.push({price:p.avgPrice,strong:true,color:p.pnl>=0?'#34bfa4':'#e07883',label:`${p.netQty>0?'LONG':'SHORT'} ${Math.abs(p.netQty)} @ ${fmt(p.avgPrice)} · ${money(p.pnl)} ${pnlParts(p.gross,p.chargesToday)}`,
+      close:{symbol:p.symbol,productType:p.productType,label:p.label,long:p.netQty>0,armed:chartExit.key===`${p.symbol}|${p.productType}`&&chartExit.until>Date.now()}});
   for(const o of trading.orders||[])if(o.symbol===symbol&&o.status===6){
     const qty=o.qty-(o.filledQty||0),buy=o.side===1,price=o.type===4&&!o.triggered?o.stopPrice:o.limitPrice;
     const name=o.role==='stop'?'SL':o.role==='target'?'TGT':`${buy?'BUY':'SELL'}${o.type===4&&!o.triggered?' TRG':''}`;
@@ -671,7 +672,20 @@ function chartTradeLines(inst){
   }
   return lines;
 }
-setChartTradeLines(chartTradeLines);
+// ✕ on a chart's position line: the first click arms it (the box reads "EXIT?") for 3 seconds, the second exits
+// at the bid / ask like the Exit buttons, so a stray click while panning never closes a trade.
+const chartExit={key:'',until:0,timer:null};
+function chartLineClose(close){
+  const key=`${close.symbol}|${close.productType}`;clearTimeout(chartExit.timer);
+  if(chartExit.key!==key||chartExit.until<=Date.now()){
+    Object.assign(chartExit,{key,until:Date.now()+3000,timer:setTimeout(()=>{chartExit.key='';redrawCandleCharts()},3000)});redrawCandleCharts();return;
+  }
+  Object.assign(chartExit,{key:'',until:0});redrawCandleCharts();
+  tradingRequest('/api/positions/exit',{symbol:close.symbol,productType:close.productType,clientId:`${Date.now()}`})
+    .then(()=>showToast('Exit sent',`Exit order for ${close.label||close.symbol} placed at the ${close.long?'bid':'ask'}.`,{kind:'order',className:'order-toast',duration:6000,href:'#/trades'}))
+    .catch(error=>showToast('Exit failed',error.message,{kind:'order',className:'order-toast',duration:9000,href:'#/trades'}));
+}
+setChartTradeLines(chartTradeLines,chartLineClose);
 function contractOf(symbol){
   for(const [expiry,chain] of Object.entries(marketStatus()?.chains||{}))for(const row of chain.rows||[])
     for(const side of ['ce','pe'])if(row[side]?.symbol===symbol)return {expiry,side:side.toUpperCase(),strike:row.strike,leg:row[side]};
@@ -720,16 +734,17 @@ function refreshTradingLive(){
   const feed=marketStatus(),trading=tradingOf(feed);if(!tradingOn(feed))return;
   const quotes=feed.quotes||{},pnl=dayPnl(trading,quotes),money=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}`;
   const strip=document.querySelector('[data-strip-pnl]');if(strip){strip.textContent=money(pnl);strip.className=pnl>0?'positive':pnl<0?'negative':''}
+  const gross=dayGross(trading,quotes),charges=dayCharges(trading);
+  document.querySelectorAll('[data-pnl-parts]').forEach(node=>{node.textContent=pnlParts(gross,charges,Number(node.dataset.pnlParts)||0)});
   if((getRoute()==='/trades'&&tradeUi.tab==='positions')||state.ticket){
     const twoDp=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}`,cls=v=>v>0?'positive':v<0?'negative':'';
     for(const p of livePositions(trading,quotes)){
       for(const row of document.querySelectorAll(`[data-position="${p.symbol}|${p.productType}"]`)){
         const set=(selector,text,tone)=>{const cell=row.querySelector(selector);if(cell){cell.textContent=text;if(tone!==undefined)cell.className=tone}};
-        set('[data-ltp]',p.ltp!==null?`₹${fmt(p.ltp)}`:'—');if(p.netQty)set('[data-unrealized]',twoDp(p.unrealized),cls(p.unrealized));set('[data-pnl]',twoDp(p.pnl),cls(p.pnl));
+        set('[data-ltp]',p.ltp!==null?`₹${fmt(p.ltp)}`:'—');if(p.netQty)set('[data-unrealized]',twoDp(p.unrealized),cls(p.unrealized));set('[data-pnl]',twoDp(p.pnl),cls(p.pnl));const net=row.querySelector('[data-pnl]');if(net?.title?.startsWith('Net ('))net.title=`Net ${pnlParts(p.gross,p.chargesToday,2)}: gross − today's charges`;
       }
     }
     for(const selector of ['[data-total-pnl]','[data-summary-pnl]']){const node=document.querySelector(selector);if(node){node.textContent=twoDp(pnl);node.className=cls(pnl)}}
-    const gross=dayGross(trading,quotes);for(const selector of ['[data-total-gross]','[data-summary-gross]']){const node=document.querySelector(selector);if(node)node.textContent=twoDp(gross)}
   }
   if(state.ticket){
     const quote=quoteFor(state.ticket.symbol);

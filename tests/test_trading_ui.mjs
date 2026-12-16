@@ -151,5 +151,5 @@ test('Paper mode adds the entry points; the ticket opens from a B button', async
   assert.match(root.innerHTML, /data-ticket-quote="ask">110.10/);
   // Switching to Normal (a trading message from the collector) removes everything and closes the ticket.
   socket.onmessage({ data: JSON.stringify({ type: 'trading', trading: { mode: 'none', configured: null } }) });
-  assert.doesNotMatch(root.innerHTML, /trade-strip|order-ticket|open-ticket|href="#\/trades"/);
+  assert.doesNotMatch(root.innerHTML, /trade-strip|order-ticket|open-ticket/);
 });

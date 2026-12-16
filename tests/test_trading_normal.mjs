@@ -1,5 +1,5 @@
-// Normal mode: no trading UI anywhere. Every page carries no order buttons, strip or Trades link,
-// and the sidebar keeps its 8 pages (the Trades page itself is reachable at #/trades for the switch).
+// Normal mode: no trading UI anywhere. No page carries order buttons or the strip; the sidebar's
+// Trades page (9 pages) only offers the switch to Paper mode.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setLiveState } from '../dist/data.js';
@@ -26,11 +26,12 @@ test('Normal mode shows no trading UI on any page', async () => {
   await settle();
   for (const route of ['/', '/option-chain', '/gex', '/analytics', '/market-profile', '/strategies', '/news', '/watchlist']) {
     location.hash = `#${route}`; windowListeners.hashchange.forEach(fn => fn()); await settle();
-    assert.doesNotMatch(root.innerHTML, /trade-strip|open-ticket|trade-cell|chart-trade|order-ticket|Trade this|href="#\/trades"/, route);
-    assert.equal((root.innerHTML.match(/class="nav-button/g) || []).length, 8, route);
+    assert.doesNotMatch(root.innerHTML, /trade-strip|open-ticket|trade-cell|chart-trade|order-ticket|Trade this/, route);
+    assert.equal((root.innerHTML.match(/class="nav-button/g) || []).length, 9, route);
+    assert.match(root.innerHTML, /href="#\/trades" class="nav-button/, route);
     assert.doesNotMatch(root.innerHTML, /Page temporarily unavailable/, route);
   }
   location.hash = '#/trades'; windowListeners.hashchange.forEach(fn => fn()); await settle();
   assert.match(root.innerHTML, /Trading is off \(Normal mode\)/);
-  assert.equal((root.innerHTML.match(/class="nav-button/g) || []).length, 8);
+  assert.match(root.innerHTML, /data-action="trade-mode" data-value="paper"/);
 });

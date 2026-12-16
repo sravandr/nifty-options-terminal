@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from market_session import ist_day, is_session_time, minute_of_day
+from market_session import close_minute, ist_day, is_session_time, minute_of_day
 
 IST = ZoneInfo("Asia/Kolkata")
 MODES = ("none", "paper", "live")
@@ -867,6 +867,13 @@ class TradingDesk:
             for other in self.broker.orders():
                 if other.get("parent") == parent and other["id"] != order["id"] and other["status"] == PENDING:
                     self.broker.cancel(other["id"], f"{'Target' if order['role'] == 'target' else 'Stop-loss'} filled (OCO)")
+        # A position closed some other way must not leave its stop or target working: they would open a new one.
+        held = self.positions().get((order["symbol"], order["productType"]))
+        if not held or not held["netQty"]:
+            for other in self.broker.orders():
+                if other["status"] == PENDING and other.get("role") in ("target", "stop") and \
+                        other["symbol"] == order["symbol"] and other["productType"] == order["productType"]:
+                    self.broker.cancel(other["id"], "Position closed")
 
     def _send_auto(self, request: dict):
         """An order the desk places itself: it waits for the rate cap instead of being refused."""
@@ -894,6 +901,12 @@ class TradingDesk:
             self._place_auto(self.deferred.pop(0))
         now = self.clock()
         day = ist_day(now)
+        closed = not is_session_time(now)
+        for orders in list(self.broker.working.values()) if isinstance(self.broker, PaperBroker) else ():
+            for order in list(orders):
+                placed = order.get("placedAt") or now
+                if ist_day(placed) < day or (closed and minute_of_day(now) >= close_minute(now) and ist_day(placed) == day):
+                    self.broker.cancel(order["id"], "Expired: a day order not filled by the close")
         if self.square_off_day != day and is_session_time(now) and minute_of_day(now) >= SQUARE_OFF_MINUTE:
             self.square_off_day = day
             self.square_off("Intraday square-off 15:20")

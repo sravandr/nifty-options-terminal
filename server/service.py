@@ -37,6 +37,7 @@ from market_session import OPEN_MINUTE, close_minute, is_session_time, session_b
 from store import CANDLE_FIELDS, Store, merge_candle
 from straddle import rolling_straddle
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
+from trading import OrderRejected, TradingDesk, contract_specs, max_order_quantity
 
 
 NEWS_CACHE_KEY = web.AppKey("news_cache", NewsCache)
@@ -100,6 +101,10 @@ IV_ANCHOR_OK = lambda lite: atm_iv_at_spot(lite) is not None
 EM_ANCHOR_OK = lambda lite: straddle_at_spot(lite)[0] is not None
 SIGNAL_COOLDOWN = 20 * 60          # one signal per setup and side per 20 minutes
 SIGNAL_LOOKBACK_DAYS = 30
+# Trading mode set in the server's config. Only "live" means anything here, and it is Stage 2:
+# Normal and Paper are switched from the page and remembered in .local/trading-mode.json.
+TRADING_CONFIG = os.environ.get("TERMINAL_TRADING_MODE", "").strip().lower()
+SPECS_FILE = "contract-specs.json"
 
 
 # Feed freshness is measured on this monotonic clock from when ticks arrive, never by comparing
@@ -200,15 +205,33 @@ def chain_matches_expiry(chain: dict, expiry: str) -> bool:
 
 
 def _master_future(path: Path, download: bool) -> str:
-    """Download (when due) and scan the large FYERS master off the event loop."""
+    """Download (when due) and scan the large FYERS master off the event loop.
+
+    The same pass saves NIFTY contract details (lot size, tick, freeze quantity, price bands) for
+    order checks, so they always come from FYERS' own data and are never hard-coded.
+    """
     if download:
         response = requests.get("https://public.fyers.in/sym_details/NSE_FO_sym_master.json", timeout=30)
         response.raise_for_status()
         path.write_bytes(response.content)
     master = json.loads(path.read_bytes())
     symbol = select_nifty_future(master, time.time())
+    _save_specs(path.parent / SPECS_FILE, contract_specs(master))
     del master
     return symbol
+
+
+def _save_specs(path: Path, specs: dict):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(specs, separators=(",", ":")), encoding="utf-8")
+    temp.replace(path)
+
+
+def _specs_from_master(path: Path) -> dict:
+    """Contract details from an already-downloaded master (first start after upgrading)."""
+    specs = contract_specs(json.loads(path.read_bytes()))
+    _save_specs(path.parent / SPECS_FILE, specs)
+    return specs
 
 
 def _finite(value):
@@ -299,6 +322,30 @@ class Collector:
         self.indices_at = None
         self.breadth_last_attempt = -BREADTH_INTERVAL
         self.breadth_roster_attempt = -1800.0
+        self.specs = json.loads((LOCAL / SPECS_FILE).read_text(encoding="utf-8")) if (LOCAL / SPECS_FILE).exists() else {}
+        self.desk = TradingDesk(LOCAL, specs=self.contract_spec, quotes=self.quotes.get,
+                                spot=lambda: (self.quotes.get(SPOT) or {}).get("ltp"), configured=TRADING_CONFIG)
+        self.desk.listeners.append(self.trading_changed)
+        self.trading_dirty = False
+
+    # Trading ------------------------------------------------------------------------------------
+    def contract_spec(self, symbol: str):
+        return getattr(self, "specs", {}).get(symbol)
+
+    def trading_changed(self, reason: str):
+        """Orders, fills or settings changed: send the page a fresh snapshot on the next flush."""
+        self.trading_dirty = True
+        if reason in ("place", "fill", "mode") and getattr(self, "socket_online", False):
+            if self.desk.symbols() - getattr(self, "subscribed", set()):
+                self.refresh_subscriptions()
+
+    async def load_specs(self):
+        """Build contract details from a master downloaded before this version, once."""
+        master = LOCAL / "NSE_FO_sym_master.json"
+        if self.specs or not master.exists():
+            return
+        with contextlib.suppress(Exception):
+            self.specs = await asyncio.to_thread(_specs_from_master, master)
 
     # In-memory candle cache ---------------------------------------------------
     # Spot and futures 1m history is read every minute by the directional meter.
@@ -397,7 +444,8 @@ class Collector:
                 "trends": {expiry: self.store.chain_trend(expiry) for expiry in self.chains},
                 "direction": self.direction(spot_history, now),
                 "setups": self.setups if getattr(self, "setups", None) else self.setup_snapshot(now=now),
-                "realizedVolatility20": realized_volatility_20(spot_history, now)}
+                "realizedVolatility20": realized_volatility_20(spot_history, now),
+                "trading": self.desk.snapshot() if getattr(self, "desk", None) else {"mode": "none"}}
 
     def structure(self):
         return (tuple(self.expiry_map), self.expiry, self.future_symbol)
@@ -753,6 +801,10 @@ class Collector:
             # ATM ±10 strikes: the tape shows ±5 but counts broad volume spikes over ±10.
             for row in strikes_around(self.chain, BROAD_STRIKES):
                 symbols.update((row["ce"]["symbol"], row["pe"]["symbol"]))
+        # Contracts with open paper/live orders or positions (they count against the socket limit).
+        desk = getattr(self, "desk", None)
+        if desk is not None:
+            symbols.update(desk.symbols())
         symbols = {s for s in symbols if s}
         # Watched contracts: most recently viewed first, so an optional socket
         # ceiling (TERMINAL_SOCKET_LIMIT) keeps the newest watches streaming.
@@ -917,6 +969,10 @@ class Collector:
             return
         if not is_market_candle_time(timestamp):
             return
+        # Paper fills: one set lookup per tick; only symbols with open orders go further.
+        desk = self.__dict__.get("desk")
+        if desk is not None and symbol in desk.watching:
+            desk.on_quote(symbol, quote)
         self.last_tick = max(self.last_tick, timestamp)
         self.last_tick_received = _monotonic()
         self._note_clock(timestamp, received)
@@ -966,6 +1022,15 @@ class Collector:
                                           "market": notice[1], "error": notice[2],
                                           "lastTick": self.last_tick,
                                           "activity": self.activity()})
+            desk = self.__dict__.get("desk")
+            if desk is not None and desk.mode != "none":
+                try:
+                    desk.housekeeping()
+                except Exception:
+                    LOG.exception("trading housekeeping failed")
+                if self.trading_dirty:
+                    self.trading_dirty = False
+                    await self.broadcast({"type": "trading", "trading": desk.snapshot()})
             # The minute ends on the exchange's clock: a PC clock running ahead must not close it early.
             cutoff = int(self.exchange_now()) // 60 * 60
             complete = {}
@@ -1020,6 +1085,8 @@ class Collector:
         download = self.store.meta("master_date") != today or not path.exists()
         # The master is ~90 MB of JSON: download and parse it in a worker thread.
         self.future_symbol = await asyncio.to_thread(_master_future, path, download)
+        with contextlib.suppress(OSError, ValueError):
+            self.specs = json.loads((LOCAL / SPECS_FILE).read_text(encoding="utf-8"))
         if download:
             self.store.put_meta("master_date", today)
         self.store.put_meta("future_symbol", self.future_symbol)
@@ -1822,6 +1889,136 @@ async def journal_delete(request):
     return json_response({"deleted": entry_id})
 
 
+# Trading ------------------------------------------------------------------------
+# Orders go through collector.desk (server/trading.py). Normal mode refuses every order action;
+# Paper mode simulates FYERS locally. Live mode is never settable from here.
+EXIT_PACE = 1 / 3          # seconds between the orders of one "exit all" (inside the order-rate cap)
+
+
+async def _body(request) -> dict:
+    try:
+        body = await request.json()
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text="JSON body required") from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="JSON object required")
+    return body
+
+
+def trading_reply(payload: dict | None = None, status: int = 200):
+    return json_response({**(payload or {}), "trading": collector.desk.snapshot()}, status=status)
+
+
+def trading_error(exc: Exception):
+    return trading_reply({"error": str(exc)}, status=400)
+
+
+async def announce_trading():
+    collector.trading_dirty = False
+    await collector.broadcast({"type": "trading", "trading": collector.desk.snapshot()})
+
+
+async def trading_state(request):
+    return trading_reply()
+
+
+async def trading_history(request):
+    return json_response(await asyncio.to_thread(collector.desk.history))
+
+
+async def trading_spec(request):
+    symbol = request.query.get("symbol", "")
+    spec = collector.contract_spec(symbol)
+    if not spec:
+        raise web.HTTPNotFound(text=f"No FYERS contract details for {symbol}")
+    return json_response({"symbol": symbol, **spec, "maxQty": max_order_quantity(spec)})
+
+
+async def trading_mode(request):
+    mode = (await _body(request)).get("mode")
+    try:
+        collector.desk.set_mode(mode)
+    except OrderRejected as exc:
+        return trading_error(exc)
+    collector.refresh_subscriptions()
+    await announce_trading()
+    return trading_reply()
+
+
+async def trading_risk(request):
+    try:
+        collector.desk.update_settings(await _body(request))
+    except OrderRejected as exc:
+        return trading_error(exc)
+    return trading_reply()
+
+
+async def trading_kill(request):
+    try:
+        result = collector.desk.set_kill(bool((await _body(request)).get("on")))
+    except OrderRejected as exc:
+        return trading_error(exc)
+    await announce_trading()
+    return trading_reply(result)
+
+
+async def order_place(request):
+    try:
+        order = collector.desk.place(await _body(request))
+    except OrderRejected as exc:
+        return trading_error(exc)
+    return trading_reply({"order": order})
+
+
+async def order_modify(request):
+    body = await _body(request)
+    try:
+        order = collector.desk.modify(str(body.get("id") or ""), body)
+    except OrderRejected as exc:
+        return trading_error(exc)
+    return trading_reply({"order": order})
+
+
+async def order_cancel(request):
+    body = await _body(request)
+    ids = [str(body["id"])] if body.get("id") else \
+        [o["id"] for o in collector.desk.broker.orders() if o["status"] == 6] if body.get("all") else []
+    if not ids:
+        raise web.HTTPBadRequest(text="id or all required")
+    done, errors = [], []
+    for index, order_id in enumerate(ids):
+        if index:
+            await asyncio.sleep(EXIT_PACE)
+        try:
+            done.append(collector.desk.cancel(order_id)["id"])
+        except OrderRejected as exc:
+            errors.append(f"{order_id}: {exc}")
+    return trading_reply({"cancelled": done, **({"error": "; ".join(errors)} if errors else {})},
+                         status=400 if errors and not done else 200)
+
+
+async def position_exit(request):
+    """Close one position (symbol and productType) or all of them with limit orders at the bid/ask."""
+    body = await _body(request)
+    if not body.get("all") and not body.get("symbol"):
+        raise web.HTTPBadRequest(text="symbol or all required")
+    requests = collector.desk.exit_orders(None if body.get("all") else body.get("symbol"), body.get("productType"))
+    if not requests:
+        return trading_reply({"error": "No open position with a live price to exit"}, status=400)
+    batch = str(body.get("clientId") or secrets.token_hex(6))[:40]
+    placed, errors = [], []
+    for index, order in enumerate(requests):
+        if index:
+            await asyncio.sleep(EXIT_PACE)
+        try:
+            placed.append(collector.desk.place({**order, "clientId": f"exit-{batch}-{order['symbol']}-{order['productType']}",
+                                                "tag": "exit"}))
+        except OrderRejected as exc:
+            errors.append(f"{order['symbol']}: {exc}")
+    return trading_reply({"orders": placed, **({"error": "; ".join(errors)} if errors else {})},
+                         status=400 if errors and not placed else 200)
+
+
 # Backtest -----------------------------------------------------------------------
 # A separate, below-normal-priority process with a read-only database connection. It is
 # refused during market hours (09:00–15:45 IST on weekdays) and stopped if the market opens.
@@ -1927,6 +2124,7 @@ async def startup(app):
     collector.tasks.append(asyncio.create_task(collector.flush_loop()))
     collector.tasks.append(asyncio.create_task(collector.load_token()))
     collector.tasks.append(asyncio.create_task(backfill_summaries()))
+    collector.tasks.append(asyncio.create_task(collector.load_specs()))
 
 
 async def shutdown(app):
@@ -1988,6 +2186,16 @@ def make_app():
     app.router.add_post("/api/journal/delete", journal_delete)
     app.router.add_get("/api/backtest", backtest_status)
     app.router.add_post("/api/backtest", backtest_start)
+    app.router.add_get("/api/trading", trading_state)
+    app.router.add_get("/api/trading/history", trading_history)
+    app.router.add_get("/api/trading/spec", trading_spec)
+    app.router.add_post("/api/trading/mode", trading_mode)
+    app.router.add_post("/api/trading/risk", trading_risk)
+    app.router.add_post("/api/trading/kill", trading_kill)
+    app.router.add_post("/api/orders", order_place)
+    app.router.add_post("/api/orders/modify", order_modify)
+    app.router.add_post("/api/orders/cancel", order_cancel)
+    app.router.add_post("/api/positions/exit", position_exit)
     app.router.add_get("/api/stream", stream)
     app.router.add_get("/", index)
     app.router.add_static("/", ROOT / "dist")
@@ -2006,7 +2214,17 @@ def ensure_port_free(port: int):
                              "or set TERMINAL_PORT to another port.") from None
 
 
+def check_trading_config(value: str = TRADING_CONFIG):
+    """Live mode is set only here, by the server's config, and is not built yet (Stage 2)."""
+    if value == "live":
+        raise SystemExit("TERMINAL_TRADING_MODE=live: Live trading is Stage 2 and not built yet. "
+                         "Unset it; Normal and Paper mode are switched from the Trades page.")
+    if value not in ("", "none", "paper"):
+        raise SystemExit(f"TERMINAL_TRADING_MODE={value!r} is not a trading mode (only 'live' is set here).")
+
+
 if __name__ == "__main__":
+    check_trading_config()
     LOCAL.mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(LOCAL / "terminal.log"), logging.StreamHandler()])

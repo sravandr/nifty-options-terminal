@@ -185,9 +185,11 @@ test('developing POC: each step\'s letter is coloured on its row; no line is dra
   assert.doesNotMatch(composite, /mp-dpoc/);
 });
 
-test('the crosshair reads prices on the axis scale and moves its lines and price tag', () => {
+test('the crosshair reads prices on the axis scale and moves its layer by transforms only', () => {
   const svg = profileChart(data, { width: 1400, rowPx: 12 });
-  assert.match(svg, /<g class="mp-cross" visibility="hidden" pointer-events="none">/);
+  // A separate layer after the SVG (inside one wrapper), not part of the SVG: moving it never repaints the profile.
+  assert.match(svg, /<div class="mp-chart-wrap"><svg class="mp-chart"[\s\S]*<\/svg><div class="mp-cross" aria-hidden="true">/);
+  assert.doesNotMatch(svg.match(/<svg class="mp-chart"[\s\S]*<\/svg>/)[0], /mp-cross/);
   const attrs = Object.fromEntries([...svg.match(/<svg class="mp-chart"[^>]*>/)[0].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(m => [m[1], Number(m[2])]));
   const geometry = { top: attrs.top, row: attrs.row, rowPx: attrs['row-px'], header: attrs.header };
   // Every axis label sits 3.5 px below its price line: the crosshair on that line reads the label's price.
@@ -195,21 +197,23 @@ test('the crosshair reads prices on the axis scale and moves its lines and price
   assert.ok(labels.length > 3);
   for (const [, y, label] of labels) assert.equal(crosshairPrice(geometry, Number(y) - 3.5), Number(label.replace(/,/g, '')));
   assert.equal(crosshairPrice(geometry, geometry.header + geometry.rowPx / 2), geometry.top - 5);   // half a 10-point row
-  // placeCrosshair on a small stand-in for the SVG element.
-  const node = () => ({ attrs: {}, textContent: '', setAttribute(k, v) { this.attrs[k] = String(v); } });
-  const parts = { '.mp-cross-h': node(), '.mp-cross-v': node(), '.mp-cross-tag': node(), '.mp-cross-text': node() };
-  const cross = { ...node(), querySelector: sel => parts[sel] };
+  // placeCrosshair on small stand-ins for the SVG and its layer.
+  const node = () => ({ style: {}, textContent: '' });
+  const parts = { '.mp-cross-h': node(), '.mp-cross-v': node(), '.mp-cross-tag': node() };
+  const classes = new Set();
+  const cross = { classList: { add: c => classes.add(c), remove: c => classes.delete(c) }, querySelector: sel => parts[sel] };
   const el = { dataset: { top: String(attrs.top), row: '10', rowPx: '12', header: String(attrs.header), axisX: '1336' },
-    getAttribute: () => '500', querySelector: sel => sel === '.mp-cross' ? cross : null };
+    getAttribute: () => '500', parentNode: { querySelector: sel => sel === '.mp-cross' ? cross : null } };
   const y = geometry.header + 24;                                    // two rows down
   assert.equal(placeCrosshair(el, { x: 200, y }), attrs.top - 20);
-  assert.equal(cross.attrs.visibility, 'visible');
-  assert.equal(parts['.mp-cross-h'].attrs.y1, y.toFixed(1));
-  assert.equal(parts['.mp-cross-v'].attrs.x1, '200.0');
-  assert.equal(parts['.mp-cross-v'].attrs.visibility, 'visible');
-  assert.equal(parts['.mp-cross-text'].textContent, new Intl.NumberFormat('en-IN').format(attrs.top - 20));
+  assert.ok(classes.has('on'));
+  assert.equal(parts['.mp-cross-h'].style.transform, `translateY(${y.toFixed(1)}px)`);
+  assert.equal(parts['.mp-cross-v'].style.transform, 'translateX(200.0px)');
+  assert.equal(parts['.mp-cross-v'].style.visibility, 'visible');
+  assert.equal(parts['.mp-cross-tag'].style.transform, `translateY(${(y - 8).toFixed(1)}px)`);
+  assert.equal(parts['.mp-cross-tag'].textContent, new Intl.NumberFormat('en-IN').format(attrs.top - 20));
   placeCrosshair(el, { x: 1350, y });                               // over the price axis: no vertical line
-  assert.equal(parts['.mp-cross-v'].attrs.visibility, 'hidden');
+  assert.equal(parts['.mp-cross-v'].style.visibility, 'hidden');
   assert.equal(placeCrosshair(el, null), null);
-  assert.equal(cross.attrs.visibility, 'hidden');
+  assert.ok(!classes.has('on'));
 });

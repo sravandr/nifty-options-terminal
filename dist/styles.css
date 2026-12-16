@@ -237,6 +237,11 @@ tr:hover .trade-hover,.watch-row:hover .trade-hover,.trade-hover:focus-within{vi
 .trade-strip .pnl-parts{font-size:10px}
 .summary-strip .pnl-parts{font-size:11px}
 @media(max-width:1180px){.trade-strip .pnl-parts{display:none}}
-.mp-cross-line{stroke:var(--muted);stroke-width:1;stroke-dasharray:4 3;opacity:.85}
-.mp-cross-tag{fill:var(--line-strong)}
-.mp-cross-text{fill:var(--text);font-size:10.5px;font-weight:800;font-variant-numeric:tabular-nums}
+/* Market profile crosshair: a layer over the chart's SVG, moved by transforms only (no repaint of the profile). */
+.mp-chart-wrap{position:relative}
+.mp-cross{position:absolute;inset:0;pointer-events:none;visibility:hidden;overflow:hidden}
+.mp-cross.on{visibility:visible}
+.mp-cross>*{position:absolute;top:0;left:0;will-change:transform}
+.mp-cross-h{height:0;border-top:1px dashed var(--muted);opacity:.85}
+.mp-cross-v{width:0;border-left:1px dashed var(--muted);opacity:.85}
+.mp-cross-tag{height:16px;border-radius:3px;background:var(--line-strong);color:var(--text);font-size:10.5px;font-weight:800;line-height:16px;padding-left:4px;box-sizing:border-box;font-variant-numeric:tabular-nums;font-style:normal}

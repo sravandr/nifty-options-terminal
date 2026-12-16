@@ -5,7 +5,7 @@ import { gammaCurveChart, gexSessionChart, netGammaChart } from './gex-charts.js
 import { buildUp, buildUpTag } from './build-up.js';
 import { renderLiveFlow, renderOiFlowCard, sessionResponse, staleQuote, wallShift } from './intraday.js';
 import { renderTapeSection, setTapeExpand, setupTape } from './tape.js';
-import { setupCandleCharts, destroyCandleCharts, redrawCandleCharts, refreshCandleCharts, resetChartViews, jumpToLatestChart, chartGridEnabled, setChartGridEnabled, chartVolumeEnabled, setChartVolumeEnabled, sparkline, multiLine, multiLineByTime, timeAxis, bars } from './charts.js';
+import { setChartTradeLines, setupCandleCharts, destroyCandleCharts, redrawCandleCharts, refreshCandleCharts, resetChartViews, jumpToLatestChart, chartGridEnabled, setChartGridEnabled, chartVolumeEnabled, setChartVolumeEnabled, sparkline, multiLine, multiLineByTime, timeAxis, bars } from './charts.js';
 import { renderContractAttractiveness, renderDirection, renderQuickAnalysis } from './quick-analysis.js';
 import { renderStrikeOiCard } from './strike-oi.js';
 import { renderStraddleCard } from './straddle.js';
@@ -18,7 +18,7 @@ import { defaultIndicatorSettings } from './indicators.js';
 import { PROFILE_COMPARISONS, spotProfileSettings, setSpotProfileSettings, spotProfileSnapshot } from './oi-profile.js';
 import { createNewsController, renderNewsPage } from './news.js';
 import { healthPill, healthPanel } from './health.js';
-import { tradingOf, tradingOn, tradeStrip, modeSwitch, tradeButtons, newTicket, renewTicketId, renderTicket, renderTicketPreview, ticketPreview, ticketRequest, ticketPrice, renderTradesPage, livePositions, dayPnl, TRADE_TABS } from './trading.js';
+import { tradingOf, tradingOn, tradeStrip, modeSwitch, tradeButtons, newTicket, renewTicketId, renderTicket, renderTicketPreview, ticketPreview, ticketRequest, ticketPrice, renderTradesPage, livePositions, dayPnl, dayGross, renderTicketBook, ticketProblem, autoLimit, roundTick, TRADE_TABS } from './trading.js';
 
 const icons={
   terminal:'<path d="M3 3v18h18"/><path d="m6 15 4-4 3 2 5-7"/>',chain:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16m6-16v16"/>',gex:'<path d="M3 20V4h18"/><path d="M6 15h3v-5H6zM11 17h3V7h-3zM16 13h3V5h-3z"/>',analytics:'<path d="M4 20V9m6 11V4m6 16v-8m4 8V7"/>',strategies:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',news:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h6M7 12h4M7 16h4m4-8h3v8h-3z"/>',watchlist:'<path d="M5 4h14v16l-7-4-7 4z"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',moon:'<path d="M20 15.4A8 8 0 0 1 8.6 4 8 8 0 1 0 20 15.4z"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',cross:'<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',close:'<path d="M18 6 6 18M6 6l12 12"/>',expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',pin:'<path d="M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7"/>',chevron:'<path d="m6 9 6 6 6-6"/>',left:'<path d="m15 18-6-6 6-6"/>',right:'<path d="m9 18 6-6-6-6"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
@@ -655,6 +655,23 @@ function quoteFor(symbol){
   const pick=(key)=>{const value=Number(live?.[key]);return value>0?value:Number(leg?.[key])>0?Number(leg[key]):null};
   return {ltp:pick('ltp'),bid:pick('bid'),ask:pick('ask')};
 }
+/** Lines for a chart: the open position (average price, live net P&L) and its working orders.
+ * Runs on every draw of every chart, so it returns at once when trading is off or nothing is open. */
+function chartTradeLines(inst){
+  const feed=marketStatus(),trading=tradingOf(feed);if(!tradingOn(feed)||(!trading.openPositions&&!trading.openOrders))return [];
+  const d=inst.canvas?.dataset||{},symbol=inst.kind==='future'?feed.futureSymbol:inst.kind==='option'?optionQuote(d.side,Number(d.strike),inst.expiry)?.symbol:null;
+  if(!symbol)return [];
+  const lines=[],money=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}`;
+  for(const p of livePositions(trading,feed.quotes||{}))if(p.symbol===symbol&&p.netQty)
+    lines.push({price:p.avgPrice,strong:true,color:p.pnl>=0?'#34bfa4':'#e07883',label:`${p.netQty>0?'LONG':'SHORT'} ${Math.abs(p.netQty)} @ ${fmt(p.avgPrice)} · ${money(p.pnl)} net`});
+  for(const o of trading.orders||[])if(o.symbol===symbol&&o.status===6){
+    const qty=o.qty-(o.filledQty||0),buy=o.side===1,price=o.type===4&&!o.triggered?o.stopPrice:o.limitPrice;
+    const name=o.role==='stop'?'SL':o.role==='target'?'TGT':`${buy?'BUY':'SELL'}${o.type===4&&!o.triggered?' TRG':''}`;
+    lines.push({price,dash:[6,4],color:o.role==='stop'?'#e07883':o.role==='target'?'#34bfa4':'#e3b341',label:`${name} ${qty} @ ${fmt(price)}`});
+  }
+  return lines;
+}
+setChartTradeLines(chartTradeLines);
 function contractOf(symbol){
   for(const [expiry,chain] of Object.entries(marketStatus()?.chains||{}))for(const row of chain.rows||[])
     for(const side of ['ce','pe'])if(row[side]?.symbol===symbol)return {expiry,side:side.toUpperCase(),strike:row.strike,leg:row[side]};
@@ -664,7 +681,7 @@ function chartTradeButton(side,strike){
   const q=optionQuote(side,Number(strike),state.expiry);if(!q?.symbol)return '';
   return `<button type="button" class="chart-trade" data-action="open-ticket" data-side="BUY" data-symbol="${escapeHtml(q.symbol)}" data-label="${escapeHtml(`NIFTY ${fmt(Number(strike),0)} ${side} · ${state.expiry}`)}" title="Open the order ticket for ${fmt(Number(strike),0)} ${side}">Trade</button>`;
 }
-function ticketDrawer(){return renderTicket(state.ticket,{trading:tradingOf(marketStatus()),quote:quoteFor(state.ticket.symbol),spot:SPOT})}
+function ticketDrawer(){return renderTicket(state.ticket,{trading:tradingOf(marketStatus()),quote:quoteFor(state.ticket.symbol),spot:SPOT,quotes:marketStatus()?.quotes||{}})}
 function tradesPage(){
   const trading=tradingOf(marketStatus());
   return renderTradesPage({trading,quotes:marketStatus()?.quotes||{},tab:tradeUi.tab,history:tradeUi.history,notice:tradeUi.notice,edit:tradeUi.edit,riskDraft:tradeUi.riskDraft,
@@ -694,26 +711,30 @@ function refreshTradingUi(){
     // Leave the page alone while a field on it is being edited; the next update or tab click redraws it.
     if(page&&!page.contains?.(document.activeElement))page.outerHTML=tradesPage();
     if(['pnl','tradebook'].includes(tradeUi.tab))loadTradeHistory(true)}
-  if(state.ticket){const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(state.ticket,{trading,quote:quoteFor(state.ticket.symbol),spot:SPOT})}
+  if(state.ticket){const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(state.ticket,{trading,quote:quoteFor(state.ticket.symbol),spot:SPOT});
+    const book=document.querySelector('.ticket-book');if(book)book.outerHTML=renderTicketBook(trading,quotes,state.ticket.symbol)}
+  redrawCandleCharts();
 }
 // Each quotes message: the strip's P&L, the Positions tab's live columns and the ticket's bid/LTP/ask.
 function refreshTradingLive(){
   const feed=marketStatus(),trading=tradingOf(feed);if(!tradingOn(feed))return;
   const quotes=feed.quotes||{},pnl=dayPnl(trading,quotes),money=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{maximumFractionDigits:0})}`;
   const strip=document.querySelector('[data-strip-pnl]');if(strip){strip.textContent=money(pnl);strip.className=pnl>0?'positive':pnl<0?'negative':''}
-  if(getRoute()==='/trades'&&tradeUi.tab==='positions'){
+  if((getRoute()==='/trades'&&tradeUi.tab==='positions')||state.ticket){
     const twoDp=v=>`${v>0?'+':v<0?'−':''}₹${Math.abs(v).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}`,cls=v=>v>0?'positive':v<0?'negative':'';
     for(const p of livePositions(trading,quotes)){
-      const row=document.querySelector(`[data-position="${p.symbol}|${p.productType}"]`);if(!row)continue;
-      const set=(selector,text,tone)=>{const cell=row.querySelector(selector);if(cell){cell.textContent=text;if(tone!==undefined)cell.className=tone}};
-      set('[data-ltp]',p.ltp!==null?`₹${fmt(p.ltp)}`:'—');if(p.netQty)set('[data-unrealized]',twoDp(p.unrealized),cls(p.unrealized));set('[data-pnl]',twoDp(p.pnl),cls(p.pnl));
+      for(const row of document.querySelectorAll(`[data-position="${p.symbol}|${p.productType}"]`)){
+        const set=(selector,text,tone)=>{const cell=row.querySelector(selector);if(cell){cell.textContent=text;if(tone!==undefined)cell.className=tone}};
+        set('[data-ltp]',p.ltp!==null?`₹${fmt(p.ltp)}`:'—');if(p.netQty)set('[data-unrealized]',twoDp(p.unrealized),cls(p.unrealized));set('[data-pnl]',twoDp(p.pnl),cls(p.pnl));
+      }
     }
     for(const selector of ['[data-total-pnl]','[data-summary-pnl]']){const node=document.querySelector(selector);if(node){node.textContent=twoDp(pnl);node.className=cls(pnl)}}
+    const gross=dayGross(trading,quotes);for(const selector of ['[data-total-gross]','[data-summary-gross]']){const node=document.querySelector(selector);if(node)node.textContent=twoDp(gross)}
   }
   if(state.ticket){
     const quote=quoteFor(state.ticket.symbol);
     document.querySelectorAll('[data-ticket-quote]').forEach(node=>{const value=quote[node.dataset.ticketQuote];node.textContent=Number.isFinite(value)?fmt(value):'—'});
-    if(state.ticket.priceMode!=='manual'){const input=document.querySelector('[data-ticket-field="price"]'),price=ticketPrice(state.ticket,quote);if(input&&document.activeElement!==input)input.value=Number.isFinite(price)?price.toFixed(2):''}
+    if(state.ticket.orderType!=='SL'&&state.ticket.priceMode!=='manual'){const input=document.querySelector('[data-ticket-field="price"]'),price=ticketPrice(state.ticket,quote);if(input&&document.activeElement!==input)input.value=Number.isFinite(price)?price.toFixed(2):''}
     const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(state.ticket,{trading,quote,spot:SPOT});
   }
 }
@@ -747,16 +768,16 @@ async function sendTicket(){
   const ticket=state.ticket;if(!ticket||ticket.sending)return;
   const trading=tradingOf(marketStatus()),quote=quoteFor(ticket.symbol),preview=ticketPreview(ticket,quote,SPOT);
   ticket.error='';ticket.message='';
-  if(!(preview.qty>0)){ticket.error='Enter a whole number of lots.';render();return}
-  if(!(preview.price>0)){ticket.error='Enter a limit price (or pick bid, LTP or ask).';render();return}
+  const problem=ticketProblem(ticket,quote,preview);if(problem){ticket.error=problem;render();return}
   if(trading.settings?.confirm!==false&&!ticket.confirming){ticket.confirming=true;render();return}
   ticket.sending=true;ticket.confirming=false;render();
   try{
     const data=await tradingRequest('/api/orders',ticketRequest(ticket,quote)),order=data.order;
     const filled=order.status===2;
     showToast(`${trading.mode==='live'?'Live':'Paper'} ${order.side===1?'buy':'sell'} ${filled?'filled':'order placed'}`,
-      `${order.qty} ${order.label||order.symbol} · ${filled?`filled at ₹${fmt(order.tradedPrice)}`:`limit ₹${fmt(order.limitPrice)}, pending`} · ${order.id}`,{kind:'order',className:'order-toast',duration:8000,href:'#/trades'});
-    if(state.ticket===ticket)state.ticket=null;
+      `${order.qty} ${order.label||order.symbol} · ${filled?`filled at ₹${fmt(order.tradedPrice)}`:order.type===4?`trigger ₹${fmt(order.stopPrice)}, limit ₹${fmt(order.limitPrice)}, waiting`:`limit ₹${fmt(order.limitPrice)}, pending`} · ${order.id}`,{kind:'order',className:'order-toast',duration:8000,href:'#/trades'});
+    // The ticket stays open: its positions list shows the new position, with Exit.
+    ticket.message=filled?`Filled: ${order.qty} at ₹${fmt(order.tradedPrice)} (${order.id})`:`${order.type===4?'Trigger order waiting':'Order pending'} (${order.id})`;renewTicketId(ticket);
   }catch(error){
     ticket.error=error.message;
     // The server kept the rejected order under this ID; the next attempt needs a new one. A lost
@@ -768,8 +789,10 @@ async function sendTicket(){
 function setupTradingEvents(){
   root.addEventListener('input',e=>{
     const field=e.target.dataset?.ticketField,ticket=state.ticket;
-    if(field&&ticket){ticket[field]=e.target.value;if(field==='price')ticket.priceMode='manual';ticket.confirming=false;
-      if(field==='price')document.querySelectorAll('.ticket-quote-cell').forEach(cell=>cell.classList.toggle('active',false));
+    if(field&&ticket){ticket[field]=e.target.value;ticket.confirming=false;
+      if(field==='price'&&ticket.orderType==='SL')ticket.limitEdited=true;
+      else if(field==='price'){ticket.priceMode='manual';document.querySelectorAll('.ticket-quote-cell').forEach(cell=>cell.classList.toggle('active',false))}
+      if(field==='trigger'&&!ticket.limitEdited){const input=document.querySelector('[data-ticket-field="price"]'),limit=autoLimit(ticket);if(input)input.value=Number.isFinite(limit)?limit.toFixed(2):''}
       const preview=document.querySelector('.ticket-preview');if(preview)preview.outerHTML=renderTicketPreview(ticket,{trading:tradingOf(marketStatus()),quote:quoteFor(ticket.symbol),spot:SPOT});
       document.querySelector('.ticket-confirm')?.remove();return}
     const risk=e.target.dataset?.riskField;if(risk){tradeUi.riskDraft={...(tradeUi.riskDraft||{}),[risk]:e.target.type==='checkbox'?e.target.checked:e.target.value};return}
@@ -782,14 +805,21 @@ function setupTradingEvents(){
     if(action==='open-ticket'){e.preventDefault();openTicket({symbol:target.dataset.symbol,label:target.dataset.label,side:target.dataset.side,source:target.dataset.source||''});return}
     if(action==='close-ticket'){state.ticket=null;render();return}
     if(action==='ticket-side'&&ticket){ticket.side=target.dataset.value;if(ticket.priceMode!=='manual')ticket.priceMode=ticket.side==='SELL'?'bid':'ask';ticket.confirming=false;render();return}
-    if(action==='ticket-price-mode'&&ticket){ticket.priceMode=target.dataset.value;ticket.confirming=false;render();return}
+    if(action==='ticket-price-mode'&&ticket){
+      if(ticket.orderType==='SL'){const value=Number(quoteFor(ticket.symbol)?.[target.dataset.value]);if(value>0)ticket.trigger=roundTick(value,ticket.spec?.tick||.05).toFixed(2)}
+      else ticket.priceMode=target.dataset.value;
+      ticket.confirming=false;render();return}
+    if(action==='ticket-type'&&ticket){ticket.orderType=target.dataset.value==='SL'?'SL':'LIMIT';ticket.limitEdited=false;ticket.price='';if(ticket.orderType==='LIMIT'&&ticket.priceMode==='manual')ticket.priceMode=ticket.side==='SELL'?'bid':'ask';ticket.confirming=false;ticket.error='';render();return}
     if(action==='ticket-product'&&ticket){ticket.product=target.dataset.value;ticket.confirming=false;render();return}
     if(action==='ticket-send'){sendTicket();return}
     if(action==='trades-tab'){if(TRADE_TABS.some(([value])=>value===target.dataset.value)){tradeUi.tab=target.dataset.value;tradeUi.edit=null;tradeUi.notice=''}
       redrawPage();if(['pnl','tradebook'].includes(tradeUi.tab))loadTradeHistory();return}
-    const act=async(run,{after}={})=>{tradeUi.notice='';target.disabled=true;try{await run();after?.()}catch(error){tradeUi.notice=error.message}finally{target.disabled=false}
+    const inTicket=!!target.closest?.('.order-ticket');
+    const act=async(run,{after}={})=>{tradeUi.notice='';if(inTicket&&state.ticket)state.ticket.error='';target.disabled=true;
+      try{await run();after?.()}catch(error){if(inTicket&&state.ticket){state.ticket.error=error.message;render()}else tradeUi.notice=error.message}finally{target.disabled=false}
       if(getRoute()==='/trades')redrawPage()};
     if(action==='trade-mode'){const mode=target.dataset.value;await act(()=>tradingRequest('/api/trading/mode',{mode}));return}
+    if(action==='trade-kill'&&target.dataset.arm==='1'&&target.dataset.armed!=='1'){target.dataset.armed='1';const text=target.innerHTML;target.textContent='Click again to turn the kill switch on';setTimeout(()=>{if(target.isConnected!==false){target.dataset.armed='';target.innerHTML=text}},4000);return}
     if(action==='trade-kill'){await act(()=>tradingRequest('/api/trading/kill',{on:target.dataset.value==='on'}));return}
     if(action==='trade-risk-save'){const draft=tradeUi.riskDraft||{};await act(()=>tradingRequest('/api/trading/risk',draft),{after:()=>{tradeUi.riskDraft=null}});return}
     if(action==='trade-exit'){await act(()=>tradingRequest('/api/positions/exit',{symbol:target.dataset.symbol,productType:target.dataset.product,clientId:`${Date.now()}`}));return}
@@ -797,9 +827,9 @@ function setupTradingEvents(){
       await act(()=>tradingRequest('/api/positions/exit',{all:true,clientId:`${Date.now()}`}));return}
     if(action==='order-cancel'){await act(()=>tradingRequest('/api/orders/cancel',{id:target.dataset.id}));return}
     if(action==='order-cancel-all'){await act(()=>tradingRequest('/api/orders/cancel',{all:true}));return}
-    if(action==='order-edit'){const order=tradingOf(marketStatus()).orders?.find(o=>o.id===target.dataset.id);if(order){tradeUi.edit={id:order.id,price:String(order.limitPrice),qty:String(order.qty)};redrawPage()}return}
+    if(action==='order-edit'){const order=tradingOf(marketStatus()).orders?.find(o=>o.id===target.dataset.id);if(order){tradeUi.edit={id:order.id,price:String(order.limitPrice),qty:String(order.qty),trigger:order.stopPrice!=null?String(order.stopPrice):''};redrawPage()}return}
     if(action==='order-edit-cancel'){tradeUi.edit=null;redrawPage();return}
-    if(action==='order-save'&&tradeUi.edit){const edit=tradeUi.edit;try{await tradingRequest('/api/orders/modify',{id:edit.id,limitPrice:Number(edit.price),qty:Number(edit.qty)});tradeUi.edit=null}catch(error){edit.error=error.message}redrawPage();return}
+    if(action==='order-save'&&tradeUi.edit){const edit=tradeUi.edit;try{await tradingRequest('/api/orders/modify',{id:edit.id,limitPrice:Number(edit.price),qty:Number(edit.qty),...(edit.trigger?{stopPrice:Number(edit.trigger)}:{})});tradeUi.edit=null}catch(error){edit.error=error.message}redrawPage();return}
   });
 }
 function basicPage(route){

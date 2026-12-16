@@ -3,14 +3,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setLiveState } from '../dist/data.js';
-import { livePositions, dayPnl, tradeStrip, modeSwitch, tradeButtons, newTicket, ticketPreview, ticketRequest, ticketPrice, renderTicket, renderTradesPage } from '../dist/trading.js';
+import { livePositions, dayPnl, dayGross, orderCharges, autoLimit, ticketProblem, renderTicketBook, tradeStrip, modeSwitch, tradeButtons, newTicket, ticketPreview, ticketRequest, ticketPrice, renderTicket, renderTradesPage } from '../dist/trading.js';
 import { renderSetupCard } from '../dist/strategies.js';
 
 const CE = 'NSE:NIFTY26D2225000CE', FUT = 'NSE:NIFTY26DECFUT';
 const spec = { symbol: CE, lot: 65, tick: 0.05, maxQty: 1690, lower: 0.05, upper: 900, label: 'NIFTY 22 Dec 26 25000 CE' };
 const paper = (extra = {}) => ({ mode: 'paper', configured: null, settings: { capital: 500000, maxDailyLoss: 10000, maxLotsPerOrder: 10, maxOpenPositions: 5, slippageTicks: 0, confirm: true },
   kill: false, lossLocked: false, rateLimit: 4, funds: { capital: 500000, realized: 0, used: 6500, available: 493500 }, openOrders: 0, openPositions: 1,
-  orders: [], trades: [], positions: [{ symbol: CE, productType: 'INTRADAY', netQty: 65, avgPrice: 100, realizedToday: -130, label: spec.label, lot: 65 }], ...extra });
+  orders: [], trades: [], charges: 0, positions: [{ symbol: CE, productType: 'INTRADAY', netQty: 65, avgPrice: 100, realizedToday: -130, label: spec.label, lot: 65 }], ...extra });
+const RATES = { brokerage: 20, brokerageRate: 0.0003, sebi: 0.000001, gst: 0.18,
+  option: { stt: 0.0015, exchange: 0.0003503, stamp: 0.00003 }, future: { stt: 0.0005, exchange: 0.0000173, stamp: 0.00002 } };
 
 test('live positions and day P&L use the latest quotes', () => {
   const quotes = { [CE]: { ltp: 110 } };
@@ -19,17 +21,69 @@ test('live positions and day P&L use the latest quotes', () => {
   assert.equal(p.pnl, 520);
   assert.equal(dayPnl(paper(), quotes), 520);
   assert.equal(dayPnl(paper(), {}), -130);              // no price yet: only the realised part
+  // Net of today's charges on the contract; gross before them.
+  const charged = paper({ positions: [{ ...paper().positions[0], chargesToday: 25.5 }] });
+  assert.equal(dayPnl(charged, quotes), 494.5);
+  assert.equal(dayGross(charged, quotes), 520);
+});
+
+test('order charges match the collector\'s formula', () => {
+  // ₹13,000 option buy: brokerage 3.90, exchange 4.5539, SEBI 0.013, stamp 0.39, GST 18% of the first three.
+  assert.ok(Math.abs(orderCharges({ symbol: CE, side: 'BUY', qty: 130, price: 100 }, RATES) - 10.3814) < .001);
+  assert.ok(Math.abs(orderCharges({ symbol: CE, side: 'SELL', qty: 260, price: 110 }, RATES) - 64.88) < .01);
+  assert.ok(Number.isNaN(orderCharges({ symbol: CE, side: 'BUY', qty: 65, price: 100 }, null)));
+});
+
+test('a trigger (stop-limit) ticket: auto limit, FYERS trigger rule, request', () => {
+  const quote = { bid: 99.9, ltp: 100, ask: 100.1 };
+  const ticket = { ...newTicket({ symbol: CE, label: 'x', side: 'BUY' }), spec, orderType: 'SL', trigger: '105' };
+  assert.equal(autoLimit(ticket), 105.55);                         // 0.5% above, rounded to the tick
+  assert.equal(autoLimit({ ...ticket, trigger: '20' }), 20.25);    // at least 5 ticks
+  assert.equal(autoLimit({ ...ticket, side: 'SELL', trigger: '95' }), 94.5);
+  const preview = ticketPreview(ticket, quote, 25000, RATES);
+  assert.equal(preview.price, 105.55);
+  assert.equal(preview.entry, 105);
+  assert.ok(preview.charges > 0 && preview.breakeven > 105);
+  assert.equal(ticketProblem(ticket, quote, preview), '');
+  const request = ticketRequest(ticket, quote);
+  assert.deepEqual({ type: request.type, stopPrice: request.stopPrice, limitPrice: request.limitPrice }, { type: 'SL', stopPrice: 105, limitPrice: 105.55 });
+  const below = { ...ticket, trigger: '99' };
+  assert.match(ticketProblem(below, quote, ticketPreview(below, quote)), /buy trigger must be above the last price/);
+  const typed = { ...ticket, limitEdited: true, price: '104' };
+  assert.match(ticketProblem(typed, quote, ticketPreview(typed, quote)), /limit at or above the trigger/);
+  assert.match(ticketProblem({ ...ticket, trigger: '' }, quote, ticketPreview({ ...ticket, trigger: '' }, quote)), /Enter a trigger price/);
+  const html = renderTicket(ticket, { trading: paper(), quote, spot: 25000 });
+  assert.match(html, /data-action="ticket-type" data-value="SL" class="active"/);
+  assert.match(html, /data-ticket-field="trigger" value="105"/);
+  assert.match(html, /data-ticket-field="price" value="105.55"/);
+  assert.match(html, /Place buy trigger order/);
+});
+
+test('the ticket lists open positions with Exit and open orders with Cancel', () => {
+  const trading = paper({ orders: [{ id: 'PP-2', symbol: CE, label: spec.label, side: 1, type: 4, qty: 65, filledQty: 0, limitPrice: 106, stopPrice: 105, status: 6, statusName: 'trigger pending' }] });
+  const book = renderTicketBook(trading, { [CE]: { ltp: 110 } }, CE);
+  assert.match(book, /book-row current" data-position="NSE:NIFTY26D2225000CE\|INTRADAY"/);
+  assert.match(book, /\+65<\/span> @ ₹100.00/);
+  assert.match(book, /data-pnl title="Net of today's charges">\+₹520.00/);
+  assert.match(book, /data-action="trade-exit" data-symbol="NSE:NIFTY26D2225000CE" data-product="INTRADAY"/);
+  assert.match(book, /OPEN ORDERS.*trg ₹105.00 lmt ₹106.00.*data-action="order-cancel" data-id="PP-2"/s);
+  assert.match(renderTicketBook(paper({ positions: [] }), {}, CE), /No open positions/);
+  const html = renderTicket({ ...newTicket({ symbol: CE, label: 'x' }), spec }, { trading, quote: {}, spot: 0, quotes: {} });
+  assert.match(html, /<aside class="detail-drawer order-ticket paper buy" role="dialog" aria-modal="false"/);
+  assert.doesNotMatch(html, /drawer-backdrop/);                  // the charts stay visible and usable
+  assert.match(html, /class="ticket-book"/);
 });
 
 test('the top strip is hidden in Normal mode and summarises Paper mode', () => {
   assert.equal(tradeStrip({ mode: 'none' }, {}), '');
   const strip = tradeStrip(paper({ openOrders: 2 }), { [CE]: { ltp: 120 } });
   assert.match(strip, /class="trade-strip paper" data-trade-strip><a href="#\/trades"/);
-  assert.match(strip, /data-action="trade-kill" data-value="on"/);
+  assert.doesNotMatch(strip, /data-action="trade-kill"/);         // the kill switch lives on the Trades page only
   assert.match(strip, /<b class="trade-mode">PAPER<\/b>/);
   assert.match(strip, /P&amp;L <b class="positive" data-strip-pnl>\+₹1,170<\/b>/);
   assert.match(strip, /1 open · 2 orders/);
-  assert.match(tradeStrip(paper({ kill: true }), {}), /strip-kill-button on" data-action="trade-kill" data-value="off".* KILL/);
+  assert.match(tradeStrip(paper({ kill: true }), {}), /<b class="strip-kill"[^>]*>.* KILL<\/b>/);
+  assert.doesNotMatch(tradeStrip(paper({ kill: true }), {}), /data-action/);
   assert.match(modeSwitch({ mode: 'none' }), /data-value="none" class="active".*data-value="paper" class="".*disabled[^>]*>Live/);
   assert.match(modeSwitch(paper()), /data-value="paper" class="active paper"/);
   assert.match(modeSwitch({ mode: 'none', configured: 'live' }), /LIVE \(server config\)/);
@@ -65,7 +119,7 @@ test('the ticket drawer: paper and live variants, confirmation', () => {
   assert.match(html, /Lot 65 · tick ₹0.05 · max 26 lots per order · band ₹0.05–₹900.00/);
   assert.match(html, /data-ticket-field="price" value="99.00"/);
   assert.match(html, /Place sell order/);
-  assert.match(html, /Paper order: simulated locally/);
+  assert.match(html, /Paper: simulated from live ticks/);
   assert.match(renderTicket({ ...ticket, confirming: true }, { trading: paper(), quote: {}, spot: 0 }), /class="ticket-confirm".*Click again to send/s);
   const live = renderTicket(ticket, { trading: { ...paper(), mode: 'live' }, quote: {}, spot: 0 });
   assert.match(live, /order-ticket live/);
@@ -82,6 +136,9 @@ test('the Trades page: Normal-mode switch, tabs, positions, orders, risk', () =>
   assert.match(page, /Positions<\/button><button type="button" data-action="trades-tab" data-value="orders"/);
   assert.match(page, /data-position="NSE:NIFTY26D2225000CE\|INTRADAY"/);
   assert.match(page, /data-pnl><b>\+₹520.00<\/b>/);
+  assert.match(page, /<th>CHARGES<\/th><th>NET P&amp;L<\/th>/);
+  assert.match(page, /TODAY'S NET P&amp;L/);
+  assert.match(page, /class="kill-button compact " data-action="trade-kill" data-value="on" data-arm="1"/);
   assert.match(page, /data-action="trade-exit" data-symbol="NSE:NIFTY26D2225000CE" data-product="INTRADAY"/);
   const orders = renderTradesPage({ trading: paper({ openOrders: 1, orders: [
     { id: 'PP261216-00002', symbol: CE, label: spec.label, side: 1, type: 4, qty: 65, filledQty: 0, limitPrice: 92, stopPrice: 90, productType: 'INTRADAY', status: 6, statusName: 'trigger pending', role: 'stop', placedAt: 1797394000 },
@@ -92,8 +149,9 @@ test('the Trades page: Normal-mode switch, tabs, positions, orders, risk', () =>
   assert.match(risk, /kill-card on/);
   assert.match(risk, /data-action="trade-kill" data-value="off"/);
   assert.match(risk, /data-risk-field="maxDailyLoss" value="10000"/);
-  const pnl = renderTradesPage({ trading: paper(), tab: 'pnl', history: { days: [{ date: '2026-12-15', realized: 1000, trades: 2, turnover: 1 }, { date: '2026-12-16', realized: -400, trades: 2, turnover: 1 }] } });
-  assert.match(pnl, /2 trading days · 1 green · total <b class="positive">\+₹600.00<\/b>/);
+  const pnl = renderTradesPage({ trading: paper(), tab: 'pnl', history: { days: [{ date: '2026-12-15', realized: 1000, trades: 2, turnover: 1, charges: 60, net: 940 }, { date: '2026-12-16', realized: -400, trades: 2, turnover: 1, charges: 50, net: -450 }] } });
+  assert.match(pnl, /2 trading days · 1 green · net <b class="positive">\+₹490.00<\/b> <small>gross \+₹600.00 · charges ₹110.00<\/small>/);
+  assert.match(pnl, /<th>GROSS<\/th><th>CHARGES<\/th><th>NET<\/th><th>CUMULATIVE NET<\/th>/);
   assert.match(pnl, /never enter live history or the trade journal/);
 });
 
@@ -158,4 +216,17 @@ test('Paper mode adds the entry points; the ticket opens from a B button', async
   socket.onmessage({ data: JSON.stringify({ type: 'trading', trading: { mode: 'none', configured: null } }) });
   assert.doesNotMatch(root.innerHTML, /trade-strip|order-ticket|open-ticket|href="#\/trades"/);
   assert.match(root.innerHTML, /class="top-center">.*data-value="none" class="active"/s);
+});
+
+test('chart trade lines: a line with a label inside the range, an edge label with an arrow outside it', async () => {
+  const { drawTradeLines } = await import('../dist/charts.js');
+  const texts = [], strokes = [];
+  const ctx = { save() {}, restore() {}, setLineDash() {}, beginPath() {}, moveTo(x, y) { strokes.push(y); }, lineTo() {}, stroke() {}, fillRect() {},
+    measureText: text => ({ width: text.length * 6 }), fillText(text) { texts.push(text); } };
+  const plot = { x: 8, y: 10, w: 300, h: 200 }, yOf = price => 10 + (120 - price) / 40 * 200;   // 80–120 visible
+  const drawn = drawTradeLines(ctx, plot, yOf, [{ price: 100, label: 'LONG 65 @ 100.00 · +₹520 net', color: '#34bfa4', strong: true },
+    { price: 130, label: 'TGT 65 @ 130.00', color: '#34bfa4', dash: [6, 4] }, { price: 70, label: 'SL 65 @ 70.00', color: '#e07883' }, { price: NaN, label: 'x' }]);
+  assert.equal(drawn, 3);
+  assert.deepEqual(texts, ['LONG 65 @ 100.00 · +₹520 net', '▲ TGT 65 @ 130.00', '▼ SL 65 @ 70.00']);
+  assert.equal(strokes.length, 1);                                  // only the visible price gets a line
 });

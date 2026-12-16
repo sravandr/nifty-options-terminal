@@ -16,6 +16,25 @@ let instances=[];
 let gridEnabled=true;
 try{gridEnabled=localStorage.getItem('terminal-chart-grid-v1')!=='false'}catch{}
 export function chartGridEnabled(){return gridEnabled}
+// Trading lines (open position, working orders) come from the page: chart -> [{price,label,color,dash,strong}].
+let tradeLines=null;
+export function setChartTradeLines(provider){tradeLines=typeof provider==='function'?provider:null}
+/** Horizontal trade lines with a label at the right of the plot, beside the price axis; one off the visible
+ * range is pinned to the top or bottom edge with an arrow instead of a line. Returns the number drawn. */
+export function drawTradeLines(ctx,plot,yOf,lines){
+  let drawn=0;
+  ctx.save();ctx.font='600 10px Segoe UI, Arial';
+  for(const line of lines){
+    if(!Number.isFinite(line.price))continue;
+    const y=yOf(line.price),above=y<plot.y,below=y>plot.y+plot.h,inside=!above&&!below;
+    if(inside){ctx.save();ctx.setLineDash(line.dash||[]);ctx.strokeStyle=line.color;ctx.lineWidth=line.strong?1.6:1.2;ctx.beginPath();ctx.moveTo(plot.x,Math.round(y)+.5);ctx.lineTo(plot.x+plot.w,Math.round(y)+.5);ctx.stroke();ctx.restore()}
+    const text=`${above?'▲ ':below?'▼ ':''}${line.label}`,width=Math.ceil(ctx.measureText(text).width)+10,labelY=Math.max(plot.y,Math.min(plot.y+plot.h-16,y-8));
+    const labelX=Math.max(plot.x+4,plot.x+plot.w-width-4);
+    ctx.fillStyle=line.color;ctx.globalAlpha=inside?.92:.75;ctx.fillRect(labelX,labelY,width,16);ctx.globalAlpha=1;
+    ctx.fillStyle=line.text||'#0b1214';ctx.fillText(text,labelX+5,labelY+11.5);drawn++;
+  }
+  ctx.restore();return drawn;
+}
 // Volume bars and the crosshair V readout (Futures and options only); off unless enabled.
 let volumeEnabled=false;
 try{volumeEnabled=localStorage.getItem('terminal-chart-volume-v1')==='true'}catch{}
@@ -73,12 +92,14 @@ function priceDomain(inst,view){
   const s=view.start,e=Math.min(view.end,inst.points.length-1),visible=inst.points.slice(s,e+1);
   // The expected move band (expiry days only) rides with the GEX overlay, whichever expiry is shown.
   const levels=inst.gexOverlay?[...gexSnapshot(inst.expiry).levels.filter(l=>l.tone!=='spot'),...expectedMoveLevels(marketStatus()?.chains)]:[];
-  let ymin=Math.min(...visible.map(p=>p.low),...levels.map(l=>l.value)),ymax=Math.max(...visible.map(p=>p.high),...levels.map(l=>l.value));
+  // Trade lines within 25% of the last price widen the range so the position and its orders stay in view.
+  const trade=tradeLines?tradeLines(inst)||[]:[],last=inst.points.at(-1)?.close,near=trade.filter(l=>Number.isFinite(l.price)&&last>0&&Math.abs(l.price-last)<=last*.25).map(l=>l.price);
+  let ymin=Math.min(...visible.map(p=>p.low),...levels.map(l=>l.value),...near),ymax=Math.max(...visible.map(p=>p.high),...levels.map(l=>l.value),...near);
   for(const series of inst.studies.series)for(let i=s;i<=e;i++){const value=series.values[i];if(Number.isFinite(value)){ymin=Math.min(ymin,value);ymax=Math.max(ymax,value)}}
   const pad=(ymax-ymin)*.11||1;
   const center=(ymin+ymax)/2+(inst.priceOffset||0),half=(ymax-ymin+pad*2)/(2*(inst.priceZoom||1));
   const manual=priceScaleByChart.get(inst.viewKey);
-  return {s,e,visible,levels,lo:manual?manual.center-manual.range/2:center-half,hi:manual?manual.center+manual.range/2:center+half};
+  return {s,e,visible,levels,trade,lo:manual?manual.center-manual.range/2:center-half,hi:manual?manual.center+manual.range/2:center+half};
 }
 
 export function barCountdown(time,frame,now=Math.floor(Date.now()/1000)){
@@ -217,7 +238,7 @@ function draw(inst){
   updateStudyLegend(inst);
   const jump=canvas.closest?.('.chart-panel')?.querySelector?.('.chart-jump-latest');
   if(!points.length)return;
-  const view=viewFor(inst),{s,e,visible,levels,lo,hi}=priceDomain(inst,view),n=view.end-view.start+1;
+  const view=viewFor(inst),{s,e,visible,levels,trade,lo,hi}=priceDomain(inst,view),n=view.end-view.start+1;
   if(jump)jump.hidden=view.end>=points.length-1;
   const yOf=v=>plot.y+(hi-v)/(hi-lo)*plot.h,xOf=i=>plot.x+(i-s+.5)*plot.w/n,step=plot.w/n;
   const showChartGrid=gridEnabled;
@@ -255,6 +276,7 @@ function draw(inst){
   });
   drawIndicators(inst,ctx,plot,s,e,xOf,yOf);
   levels.forEach(level=>{const y=yOf(level.value);if(y<plot.y||y>plot.y+plot.h)return;const color=level.tone==='call'?c.up:level.tone==='put'?c.down:level.tone==='em'?c.blue||'#77b8e7':c.amber;ctx.save();ctx.setLineDash(level.tone==='em'?[2,4]:[5,4]);ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(plot.x,y+.5);ctx.lineTo(plot.x+plot.w,y+.5);ctx.stroke();ctx.restore();ctx.fillStyle=color;ctx.font='700 9px Segoe UI, Arial';ctx.fillText(level.label,plot.x+5,y-3)});
+  if(trade.length)drawTradeLines(ctx,plot,yOf,trade);
   const last=points.at(-1),lastY=yOf(last.close),countdown=marketStatus()?.market==='open'?barCountdown(last.time,frame):'';
   inst.drawnCountdown=countdown;
   if(lastY>=plot.y&&lastY<=plot.y+plot.h){

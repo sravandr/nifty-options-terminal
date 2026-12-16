@@ -332,8 +332,11 @@ class SessionCalendarTests(unittest.TestCase):
                 day = day.replace(day=day.day) - __import__("datetime").timedelta(days=1)
             at = lambda hour, minute: int(day.replace(hour=hour, minute=minute).timestamp())
             bar = lambda moment: {"time": moment, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 0}
-            store.put_candles("S", [bar(at(9, 5)), bar(at(9, 15)), bar(at(15, 39)), bar(at(15, 40)), bar(at(17, 45))], "history")
-            self.assertEqual([row["time"] for row in collector.recent_candles("S")], [at(9, 15), at(15, 39)])
+            # The day's close is 15:45 from 7 Dec 2026 (15:40 before): its last in-session candle starts a minute earlier.
+            close = service.close_minute(day.timestamp())
+            last, after = at(close // 60, close % 60 - 1), at(close // 60, close % 60)
+            store.put_candles("S", [bar(at(9, 5)), bar(at(9, 15)), bar(last), bar(after), bar(at(17, 45))], "history")
+            self.assertEqual([row["time"] for row in collector.recent_candles("S")], [at(9, 15), last])
 
     def test_breadth_runs_through_the_closing_session(self):
         self.assertEqual(service.breadth_slot(datetime(2026, 11, 13, 15, 35, tzinfo=IST)), "2026-11-13 15:30")

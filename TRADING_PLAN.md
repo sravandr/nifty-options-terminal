@@ -1,6 +1,6 @@
 # Trading plan: order placement, paper trading and live trading
 
-Status: **design agreed, not built.** Written 16 Dec 2026. Nothing here is implemented yet.
+Status: **Stage 1 built and tested (16 Dec 2026); Stage 2 not started.** Paper mode, the broker interface (`none`, `paper`), risk limits, kill switch, order-rate cap, unique order IDs, the append-only order log, the trading API, the order ticket, the Trades page and the top bar strip are in place (`server/trading.py`, `dist/trading.js`; README section "Trading: Normal and Paper mode"). Not yet checked against a live market session: paper fills from real ticks, intraday square-off at 15:20 and the contract details from the daily master. Left: Stage 2 (the `fyers` broker, the fake FYERS order API, the Live start lock and start-up reconciliation, cloud setup files), the optional chart lines, and the journal link for live P&L history.
 
 ## Goal
 

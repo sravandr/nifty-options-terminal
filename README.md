@@ -2,7 +2,7 @@
 
 **Active project:** `D:\Python\Git\Terminal`. All future coding and project files belong here. Run the commands below from this directory. The former Codex worktree is a recovery snapshot; do not run its collector. Previous conflicting files and old previews are preserved in `.local/migration-backups/`.
 
-A private, single-user NIFTY options workspace. The browser interface can run in demo mode or connect to a local, read-only FYERS API v3 collector. There are no broker order actions.
+A private, single-user NIFTY options workspace. The browser interface can run in demo mode or connect to a local FYERS API v3 collector that reads market data. Orders exist only in **Paper mode**, a local simulator (see [Trading](#trading-normal-and-paper-mode)); nothing is ever sent to FYERS. Live trading is designed (`TRADING_PLAN.md`) but not built.
 
 ## Run locally
 
@@ -166,6 +166,42 @@ States: **Ready** (all checks pass), **Triggered · checks open** (the trigger h
 
 **Chain panel tabs.** On the Terminal, the Chain and Compare tabs each keep their own scroll position when you switch between them.
 
+## Trading: Normal and Paper mode
+
+The design is in `TRADING_PLAN.md`. Stage 1 (this) is built: the broker layer, Paper mode and the shared trading features. Stage 2, the live FYERS broker and the cloud setup, is not built.
+
+**Modes.** *Normal* is the terminal exactly as before: no order buttons, no strip in the top bar, 8 sidebar pages. *Paper* adds the trading UI with an amber `PAPER` badge and sends orders to a local simulator. Switch between them on the **Trades** page (`http://127.0.0.1:4174/#/trades`; in Normal mode it is reachable only by that address) without restarting; the choice is kept per machine in `.local/trading-mode.json`. You cannot switch to Normal while paper orders are open. *Live* can never be set from the page: it is set only by `TERMINAL_TRADING_MODE=live` in the server's environment, and because Stage 2 is not built the collector refuses to start with it. `/api/state` carries `trading.mode` (`none`, `paper` or `live`), and the page shows or hides the trading UI from it.
+
+**Entry points** (Paper mode only). The order ticket slides in from the right. It opens from the **B** / **S** buttons that appear on hover in the Option Chain (a narrow column beside each side's info button) and on the Watchlist's futures and pinned-contract rows, from **Trade** on the CE and PE chart headers, and from **Trade this** on a *Ready* Strategies setup (the suggested contract, buy side). The ticket has buy/sell, lots, a limit price taken from the bid, LTP or ask (or typed), an optional stop-loss and target, Intraday or Margin (carry-forward), and a preview of the quantity, premium or approximate margin, available funds, and the risk and reward to the stop and target. It asks for a second click before sending (switch this off under Risk). In Live mode the drawer has a red border and its button reads "Place LIVE order".
+
+**Top bar strip.** `PAPER · P&L +₹1,240 · 2 open · 1 order`, with KILL or LOSS LIMIT when either applies. It opens the Trades page. Today's P&L is realised plus open profit at the live last price, before charges.
+
+**Trades page.** *Positions* (net quantity, average, LTP, unrealised, realised today, P&L, **Exit** per position and **Exit all**: limit orders at the bid for longs, the ask for shorts), *Orders* (today's and open orders with status, fills and messages; **Modify** price or quantity, **Cancel**, **Cancel all**), *Tradebook*, *PnL history* (realised P&L per day and cumulative) and *Risk* (limits and the kill switch). Live columns update with each quote message; nothing else on the page is redrawn per tick.
+
+**Paper mode follows FYERS' rules.**
+- The same order lifecycle and status codes as FYERS: pending (6), partially filled (6 with a filled quantity), filled (2), rejected (5), cancelled (1); FYERS symbols, sides (1 buy, −1 sell) and product types `INTRADAY` and `MARGIN`.
+- **Limit orders only**; market and stop-market orders are refused. The ticket's stop-loss becomes a *stop-limit* exit (type 4, its limit 3% beyond the trigger) and the target a limit exit, both placed once the entry fills; when one fills the other is cancelled, and both are cancelled if the position is closed another way.
+- Contract details come from the FYERS symbol master, never hard-coded: lot size, tick (₹0.05 for options; futures use their own, ₹0.10 today), the freeze quantity and the day's price band. They are saved to `.local/contract-specs.json` whenever the collector reads the master (daily), and built once from an already-downloaded master on the first start. A quantity must be whole lots and **below** the freeze quantity (1755 → at most 1690, 26 lots of 65; conservative by one lot if FYERS' figure is already the maximum); a price must be on the tick and inside the band. Orders are accepted 09:15–15:45 IST only.
+- Rejections are simulated and listed with their reason: lot size, tick, maximum quantity, price band, market closed, unknown contract, risk limits, funds.
+- **Fills** come from the ticks the collector already receives. A buy fills when the ask reaches the limit (at the ask) or the last trade does (at the limit); a sell mirrors this with the bid. An order that can fill on its latest quote fills at once. Optional slippage makes each fill N ticks worse, never past the limit. Queue position, partial fills and price impact are not modelled, so results on illiquid strikes look better than reality.
+- INTRADAY positions are closed at the last price from 15:20 IST and open INTRADAY orders are cancelled; day orders not filled by the close expire. Positions in expired contracts are not settled.
+- A contract with an open paper order or position joins the market socket; it counts against `TERMINAL_SOCKET_LIMIT`.
+- Funds: paper capital (default ₹5,00,000) plus realised P&L, less margin in use: the premium for bought options, about 12% of the notional for short options (on spot) and futures. The data app's margin API is not used, so this is approximate.
+
+**Safety, in every mode that trades.**
+- **Kill switch** (Risk tab): cancels every open order that would add to a position and refuses new ones. Orders that reduce a position, and working stop-loss and target exits, stay allowed so you can flatten.
+- **Maximum loss per day** (realised plus open loss today; once reached only reducing orders are allowed until the next day), **maximum lots per order** and **maximum open positions** (exits always allowed). Defaults: ₹10,000, 10 lots, 5 positions.
+- A hard cap of **4 order actions a second** (place, modify, cancel), well below the exchange's 10. Exit all and Cancel all pace themselves; the desk's own exit orders wait for the cap instead of being refused.
+- A unique order ID (`PPyymmdd-nnnnn`) on every order, and a client ID from the ticket: a double-click or retry returns the first order instead of placing a second.
+- An **order log that is only ever added to**: SQLite triggers refuse any update or delete. The paper broker rebuilds its orders and trades from it at start-up.
+- **Paper and live records are kept apart**: paper in `.local/trading-paper.sqlite3`, live (Stage 2) in `.local/trading-live.sqlite3`. Paper P&L never appears in live history or the Strategies journal.
+
+**Performance.** Fill checks run on the existing tick path. For each tick the collector checks one set of symbols with open orders (about 0.3 µs); only those symbols are compared with their resting orders (about 6 µs for five orders), and only a fill writes to disk. Risk limits, square-off and expiry run in the existing half-second flush loop. Order updates reach the page as one `trading` message per flush, only when something changed. In Normal mode the browser draws nothing new and the collector does no trading work beyond that one set lookup.
+
+**API.** `GET /api/trading` (snapshot), `GET /api/trading/history` (per-day P&L and all trades), `GET /api/trading/spec?symbol=` (lot, tick, maximum quantity, band), `POST /api/trading/mode` (`{"mode":"none"|"paper"}`; `live` is refused), `POST /api/trading/risk`, `POST /api/trading/kill` (`{"on":true}`), `POST /api/orders` (`{"clientId","symbol","side","qty","limitPrice","productType","exits":{"stopLoss","target"}}`), `POST /api/orders/modify`, `POST /api/orders/cancel` (`{"id"}` or `{"all":true}`), `POST /api/positions/exit` (`{"symbol","productType"}` or `{"all":true}`). Errors return 400 with `{"error"}`. The code is `server/trading.py` (broker interface, paper broker, risk desk, log) and `dist/trading.js` (ticket, Trades page, strip).
+
+**Not built yet (Stage 2):** the `fyers` broker (place, modify, cancel, reads and the order-update stream through the trading app), a fake FYERS order API for tests, the Live-mode start lock with the check of FYERS' orders and positions at start-up, and the cloud setup files. Optional entry/stop/target lines on the charts are not built either.
+
 ## Page scrolling
 
 Actions that redraw the current page (toggles, tabs, scope or range selectors, opening and closing the contract drawer, chain refreshes, news refreshes) keep every scrolled area where it was, including the page itself and inner tables and panels. Moving to a different page starts it at the top.
@@ -181,5 +217,7 @@ python scripts/verify-project.py --url http://127.0.0.1:4174
 ```
 
 The link checker verifies local imports, assets, navigation routes, the hosting directory and served-file checksums. Its `--url` check requires the collector to be running; omit that argument for a filesystem-only check.
+
+Trading tests (`tests/test_trading.py`, `tests/test_trading_api.py`, `tests/test_trading_ui.mjs`, `tests/test_trading_normal.mjs`) cover the order lifecycle, exchange-rule and risk rejections, fills and slippage, stop-loss/target exits, square-off, the kill switch, the rate cap, repeat-request protection, the append-only log and restart replay, the API routes, the tick-path hook, the ticket and Trades page, the entry points in Paper mode, and that Normal mode shows no trading UI.
 
 Automated tests cover snapshot normalization, GEX, directional expansion, RV20, contract-score boundaries, SQLite retention, and the localhost API in demo mode. **Live FYERS validation requires your configured app and an authenticated market session.** Check actual response fields and Greek units, India VIX history, futures master resolution, option OI units, reconnection, and history-to-live candles during the first market-hour run before relying on the display.

@@ -127,7 +127,37 @@ export function profileChart(data, {width = 1200, rowPx = PROFILE_DEFAULTS.rowPx
   }
   // Dates sit in their own strip that stays in view while the prices scroll.
   const head = `<svg class="mp-head" width="${total}" height="${HEAD_H}" viewBox="0 0 ${total} ${HEAD_H}" aria-hidden="true">${heads.join('')}</svg>`;
-  return `${head}<svg class="mp-chart" width="${total}" height="${Math.round(height)}" viewBox="0 0 ${total} ${Math.round(height)}" data-top="${top}" data-row="${row}" data-row-px="${rowPx}" data-header="${HEADER}" role="img" aria-label="Market profile, ${sessions.length} sessions">${parts.join('')}</svg>`;
+  // Crosshair (hidden until the pointer is over the chart; app.js moves it): a horizontal and a vertical line
+  // and a price tag on the axis, like spot's.
+  const axisX = total - AXIS;
+  parts.push(`<g class="mp-cross" visibility="hidden" pointer-events="none"><line class="mp-cross-line mp-cross-h" x1="0" x2="${axisX}" y1="0" y2="0"/><line class="mp-cross-line mp-cross-v" x1="0" x2="0" y1="0" y2="${Math.round(height)}"/><rect class="mp-cross-tag" x="${axisX + 2}" y="0" width="${AXIS - 4}" height="16" rx="3"/><text class="mp-cross-text" x="${axisX + 6}" y="0"></text></g>`);
+  return `${head}<svg class="mp-chart" width="${total}" height="${Math.round(height)}" viewBox="0 0 ${total} ${Math.round(height)}" data-top="${top}" data-row="${row}" data-row-px="${rowPx}" data-header="${HEADER}" data-axis-x="${axisX}" role="img" aria-label="Market profile, ${sessions.length} sessions">${parts.join('')}</svg>`;
+}
+
+/** The price at a height in the chart (SVG units), on the same scale as the axis: a row of `row` points
+ * spans `rowPx` pixels, with `top` at the header line. Rounded to the point. */
+export function crosshairPrice({top, row, rowPx, header}, y) {
+  return Math.round(top - (y - header) * row / rowPx);
+}
+
+/** Moves the chart's crosshair to (x, y) in SVG units, or hides it when `point` is null. The vertical line is
+ * left out over the price axis. Returns the price shown, or null. */
+export function placeCrosshair(svg, point) {
+  const cross = svg?.querySelector?.('.mp-cross');
+  if (!cross) return null;
+  if (!point) { cross.setAttribute('visibility', 'hidden'); return null; }
+  const geometry = {top: Number(svg.dataset.top), row: Number(svg.dataset.row), rowPx: Number(svg.dataset.rowPx), header: Number(svg.dataset.header)};
+  const axisX = Number(svg.dataset.axisX), height = Number(svg.getAttribute('height')) || 0;
+  const y = Math.max(geometry.header, Math.min(height, point.y)), price = crosshairPrice(geometry, y);
+  const set = (selector, attrs) => { const node = cross.querySelector(selector); if (node) for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value); };
+  set('.mp-cross-h', {y1: f1(y), y2: f1(y)});
+  set('.mp-cross-v', {x1: f1(point.x), x2: f1(point.x), visibility: point.x < axisX ? 'visible' : 'hidden'});
+  set('.mp-cross-tag', {y: f1(y - 8)});
+  set('.mp-cross-text', {y: f1(y + 4)});
+  const text = cross.querySelector('.mp-cross-text');
+  if (text) text.textContent = num(price);
+  cross.setAttribute('visibility', 'visible');
+  return price;
 }
 
 /** Spot's vertical position in the chart, for scrolling it into view. */

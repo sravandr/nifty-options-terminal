@@ -10,7 +10,7 @@ import { renderContractAttractiveness, renderDirection, renderQuickAnalysis } fr
 import { renderStrikeOiCard } from './strike-oi.js';
 import { renderStraddleCard } from './straddle.js';
 import { readyCount, renderBacktest, renderSetupGrid, renderStrategiesPage } from './strategies.js';
-import { renderProfilePage, fitRowPx, spotOffset, PROFILE_DEFAULTS, PROFILE_ROWS, PROFILE_DAYS, PROFILE_ZOOMS, normalizeLayout, layoutParams, profileHit, profileMenuItems, applyProfileAction } from './market-profile.js';
+import { renderProfilePage, fitRowPx, spotOffset, placeCrosshair, PROFILE_DEFAULTS, PROFILE_ROWS, PROFILE_DAYS, PROFILE_ZOOMS, normalizeLayout, layoutParams, profileHit, profileMenuItems, applyProfileAction } from './market-profile.js';
 import { contractAttractiveness } from './contract-attractiveness.js';
 import { directionState } from './quick-analysis.js';
 import { chartIndicatorSettings, setChartIndicatorSettings, activeIndicatorCount, indicatorSettingsDialog, indicatorSettingsFromForm } from './indicator-settings.js';
@@ -525,11 +525,13 @@ function marketProfilePage(){
     expanded:panelExpanded('market-profile'),expandButton:expandButton('market-profile','market profile'),live:profileLive(),paged:profileData.befores.length>0,
     layout:profileLayout,menu:profileMenu});
 }
+let profileCross=null;            // the market profile crosshair's last position (SVG units), while the mouse is over it
 // Keep the reader's place in the chart across a refresh; the first draw of a request centres spot.
 function redrawProfile(){
   const scroller=document.querySelector('.mp-scroll'),place=scroller?{top:scroller.scrollTop,left:scroller.scrollLeft}:null;
   render();
   const next=document.querySelector('.mp-scroll');if(!next)return;
+  if(profileCross)placeCrosshair(document.querySelector('.mp-chart'),profileCross);   // a refresh keeps the crosshair where it was
   if(place&&profileData.centred===profileData.key){next.scrollTop=place.top;next.scrollLeft=place.left;return}
   const offset=spotOffset(profileData.data,profilePrefs.rowPx);
   if(offset!==null){next.scrollTop=Math.max(0,offset-next.clientHeight/2);next.scrollLeft=next.scrollWidth}
@@ -1269,6 +1271,14 @@ root.addEventListener('pointerdown',e=>{if(e.pointerType!=='touch'&&e.pointerTyp
 const cancelProfilePress=e=>{if(!profilePress)return;if(e.type==='pointermove'&&Math.hypot(e.clientX-profilePress.x,e.clientY-profilePress.y)<10)return;clearTimeout(profilePress.timer);profilePress=null};
 ['pointermove','pointerup','pointercancel'].forEach(type=>root.addEventListener(type,cancelProfilePress));
 window.addEventListener('keydown',e=>{if(e.key==='Escape')closeProfileMenu()});
+// Market profile crosshair (mouse only): follows the pointer with the price on the axis, for reading levels.
+root.addEventListener('pointermove',e=>{
+  if(e.pointerType&&e.pointerType!=='mouse')return;
+  const svg=e.target.closest?.('.mp-chart');if(!svg){if(profileCross){profileCross=null;placeCrosshair(document.querySelector('.mp-chart'),null)}return}
+  const box=svg.getBoundingClientRect(),scale=(Number(svg.getAttribute('width'))||box.width)/(box.width||1);
+  profileCross={x:(e.clientX-box.left)*scale,y:(e.clientY-box.top)*scale};placeCrosshair(svg,profileCross);
+});
+root.addEventListener('pointerout',e=>{const svg=e.target.closest?.('.mp-chart');if(svg&&!svg.contains(e.relatedTarget)){profileCross=null;placeCrosshair(svg,null)}});
 root.addEventListener('click',markNewsLinkSeen);
 root.addEventListener('auxclick',markNewsLinkSeen);
 root.addEventListener('submit',e=>{

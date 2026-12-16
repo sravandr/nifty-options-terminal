@@ -125,7 +125,7 @@ The pure calculation registry in `dist/indicators.js` defines labels, input cons
 
 ## Market Profile
 
-The **Market Profile** page draws a split profile of the latest sessions side by side on one shared price axis, so a level from last week lines up with today.
+The **Market Profile** page draws a split profile of the latest sessions side by side on one shared price axis, so a level from last week lines up with today. A crosshair follows the mouse over the chart, with the price at that height in a tag on the price axis, for reading levels.
 
 - **Letters (TPO):** one letter per half-hour period that traded at a price row: A = 09:15–09:45 … M = 15:15–15:45 (15:15–15:40 before 7 Dec 2026; M includes the closing auction). Each row is labelled by its lower bound, so row 25,750 covers 25,750–25,759.99.
 - **Value area and POC:** the shaded box holds 70% of the TPOs, grown from the POC by adding the larger of the next two rows above or below. The highlighted row is the TPO POC. The left bars are futures volume at price; the orange bar is the volume POC.

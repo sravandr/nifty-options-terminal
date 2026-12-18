@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
 import service
 from service import Collector, check_trading_config
+from server_config import square_off_minute
 from test_trading import CE, PE, SPECS, Clock, at
 from trading import TradingDesk
 
@@ -121,12 +122,81 @@ class TradingApiTests(unittest.TestCase):
 
         self.run_client(steps)
 
-    def test_live_is_refused_in_the_server_config(self):
-        with self.assertRaisesRegex(SystemExit, "Stage 2"):
-            check_trading_config("live")
+    def test_live_starts_after_the_login_locked_then_trades_through_the_api(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from fake_fyers import FakeFyers
+        from live import public_ip_status
+
+        self.collector.desk.log.close() if self.collector.desk.log else None
+        desk = TradingDesk(Path(self.dir.name) / "live", specs=self.collector.contract_spec, quotes=self.collector.quotes.get,
+                           clock=self.clock, monotonic=self.clock.monotonic, configured="live")
+        desk.listeners.append(self.collector.trading_changed)
+        self.collector.desk = desk
+        self.collector.quotes[CE] = {"ltp": 100.0, "bid": 99.95, "ask": 100.0}
+        fake = FakeFyers(self.clock)
+        sockets = []
+
+        async def ip_check(collector):
+            status = public_ip_status("203.0.113.7", "203.0.113.7")
+            collector.desk.set_live_ip(status)
+            return status
+
+        async def order_socket(collector):
+            sockets.append(1)
+
+        async def steps(client):
+            state = await (await client.get("/api/state")).json()
+            self.assertEqual(state["trading"]["live"]["login"], False)
+            with patch.object(service, "TRADING_CONFIG", "live"), patch.object(Collector, "check_public_ip", ip_check), \
+                    patch.object(Collector, "start_order_socket", order_socket), \
+                    patch.object(Collector, "make_model", lambda collector: fake), patch.object(self.collector, "token", "t"):
+                await self.collector.start_live()
+                trading = (await (await client.get("/api/state")).json())["trading"]
+                self.assertEqual((trading["mode"], trading["live"]["armed"], trading["live"]["login"]), ("live", False, True))
+                self.assertEqual(sockets, [1])
+                order = {"clientId": "x1", "symbol": CE, "side": "BUY", "qty": 65, "limitPrice": 100.0, "productType": "INTRADAY"}
+                locked = await client.post("/api/orders", json=order)
+                self.assertIn("locked until the start-up check", (await locked.json())["error"])
+                armed = await (await client.post("/api/trading/live/arm", json={})).json()
+                self.assertTrue(armed["trading"]["live"]["armed"])
+                placed = await (await client.post("/api/orders", json={**order, "clientId": "x2"})).json()
+                self.assertEqual(placed["order"]["brokerId"], "26121700000001")
+                fake.fill(placed["order"]["brokerId"])                # the socket missed it: the book read finds it
+                self.clock.now += 3
+                self.collector.live_watch()
+                for _ in range(20):
+                    await asyncio.sleep(0.02)
+                    if not self.collector.live_syncing:
+                        break
+                trading = (await (await client.post("/api/trading/live/recheck", json={})).json())["trading"]
+                self.assertEqual(trading["positions"][0]["netQty"], 65)
+                self.assertEqual(trading["live"]["issues"][0]["kind"], "unprotected")
+                # A second login the same day keeps the records and swaps the FYERS client.
+                await self.collector.start_live()
+                self.assertTrue(self.collector.desk.live["armed"])
+                self.assertEqual(len(self.collector.desk.broker.trades()), 1)
+            mode = await client.post("/api/trading/mode", json={"mode": "paper"})
+            self.assertIn("configured for Live", (await mode.json())["error"])
+
+        self.run_client(steps)
+
+    def test_live_needs_a_trading_app_and_its_whitelisted_ip_and_nothing_opens_to_every_network(self):
+        with self.assertRaisesRegex(SystemExit, "ends in -200"):
+            check_trading_config("live", app_id="ABCD1234-100", static_ip="203.0.113.7", host="127.0.0.1")
+        with self.assertRaisesRegex(SystemExit, "TERMINAL_STATIC_IP"):
+            check_trading_config("live", app_id="ABCD1234-200", static_ip="", host="127.0.0.1")
+        check_trading_config("live", app_id="ABCD1234-200", static_ip="203.0.113.7", host="127.0.0.1")
+        check_trading_config("", host="100.101.102.103")                      # a Tailscale address
+        for host in ("0.0.0.0", "::"):
+            with self.assertRaisesRegex(SystemExit, "every network"):
+                check_trading_config("", host=host)
         with self.assertRaisesRegex(SystemExit, "not a trading mode"):
-            check_trading_config("demo")
-        check_trading_config("")
+            check_trading_config("demo", host="127.0.0.1")
+        check_trading_config("", host="127.0.0.1")
+        self.assertEqual(square_off_minute("15:15"), 915)
+        for bad in ("15:30", "3pm", "13:59"):
+            with self.assertRaisesRegex(SystemExit, "from 14:00 to 15:20"):
+                square_off_minute(bad)
 
 
 class TickPathTests(unittest.TestCase):

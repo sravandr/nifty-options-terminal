@@ -1,0 +1,8 @@
+# The collector's Python packages (server/). Install into a virtual environment:
+#   python -m venv .venv && .venv/bin/pip install -r requirements.txt      (Linux)
+#   python -m venv .venv; .venv\Scripts\pip install -r requirements.txt    (Windows)
+aiohttp>=3.9,<4
+fyers-apiv3==3.1.18
+requests>=2.31,<3
+# Linux has the IANA time zones; Windows needs this for Asia/Kolkata.
+tzdata; sys_platform == "win32"

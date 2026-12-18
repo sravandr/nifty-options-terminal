@@ -1,0 +1,3 @@
+# Files run on the Linux server keep LF line endings, also in a Windows checkout copied there.
+deploy/linux/** text eol=lf
+deploy/preflight.py text eol=lf

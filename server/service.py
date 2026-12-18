@@ -22,6 +22,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+import aiohttp
 from aiohttp import WSCloseCode, WSMsgType, web
 from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
@@ -38,6 +39,9 @@ from store import CANDLE_FIELDS, Store, merge_candle
 from straddle import rolling_straddle
 from tape import BROAD_STRIKES, build_tape, strikes_around, tape_window
 from trading import OrderRejected, TradingDesk, contract_specs, max_order_quantity
+from live import FyersBroker, public_ip_status
+from server_config import (HOST, LIVE_SQUARE_OFF, PORT, REDIRECT, STATIC_IP, TRADING_CONFIG, check_trading_config,
+                           square_off_minute)
 
 
 NEWS_CACHE_KEY = web.AppKey("news_cache", NewsCache)
@@ -48,8 +52,6 @@ LOCAL = ROOT / ".local"
 IST = ZoneInfo("Asia/Kolkata")
 SPOT = "NSE:NIFTY50-INDEX"
 VIX = "NSE:INDIAVIX-INDEX"
-PORT = int(os.environ.get("TERMINAL_PORT", "4174"))
-REDIRECT = f"http://127.0.0.1:{PORT}/api/auth/callback"
 LOG = logging.getLogger("terminal")
 HISTORY_LOOKBACK_DAYS = 93
 HISTORY_CHUNK_DAYS = 30
@@ -101,9 +103,11 @@ IV_ANCHOR_OK = lambda lite: atm_iv_at_spot(lite) is not None
 EM_ANCHOR_OK = lambda lite: straddle_at_spot(lite)[0] is not None
 SIGNAL_COOLDOWN = 20 * 60          # one signal per setup and side per 20 minutes
 SIGNAL_LOOKBACK_DAYS = 30
-# Trading mode set in the server's config. Only "live" means anything here, and it is Stage 2:
-# Normal and Paper are switched from the page and remembered in .local/trading-mode.json.
-TRADING_CONFIG = os.environ.get("TERMINAL_TRADING_MODE", "").strip().lower()
+# Live mode: orders are blocked while this machine's public IP differs from TERMINAL_STATIC_IP (checked at
+# start, after each login and every IP_CHECK_INTERVAL seconds).
+IP_CHECK_INTERVAL = 600
+PUBLIC_IP_URLS = ("https://api.ipify.org", "https://checkip.amazonaws.com")
+ORDER_SOCKET_RETRY = 60        # seconds between restarts of an order socket that gave up reconnecting
 SPECS_FILE = "contract-specs.json"
 
 
@@ -327,6 +331,126 @@ class Collector:
                                 spot=lambda: (self.quotes.get(SPOT) or {}).get("ltp"), configured=TRADING_CONFIG)
         self.desk.listeners.append(self.trading_changed)
         self.trading_dirty = False
+        if TRADING_CONFIG == "live":
+            self.desk.live_square_off = square_off_minute(LIVE_SQUARE_OFF)
+        self.order_socket = None
+        self.order_socket_at = 0.0
+        self.live_syncing = False
+
+    # Live trading (Stage 2) ---------------------------------------------------------------------
+    async def check_public_ip(self) -> dict:
+        """This machine's public IP against TERMINAL_STATIC_IP (no account details are sent)."""
+        ip, error = None, ""
+        for url in PUBLIC_IP_URLS:
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+                    async with session.get(url) as response:
+                        text = (await response.text()).strip()
+                if re.fullmatch(r"[0-9A-Fa-f:.]{3,45}", text):
+                    ip = text
+                    break
+                error = "unexpected reply"
+            except Exception as exc:
+                error = exc.__class__.__name__
+        status = public_ip_status(ip, STATIC_IP, error)
+        self.desk.set_live_ip(status)
+        if not status["ok"]:
+            LOG.warning("live: %s", status["note"])
+        return status
+
+    async def ip_loop(self):
+        while True:
+            await self.check_public_ip()
+            await asyncio.sleep(IP_CHECK_INTERVAL)
+
+    async def start_live(self):
+        """After each FYERS login on a server configured for Live: check the IP, start (or refresh) Live
+        mode with a FYERS broker, and open the order-update socket."""
+        if TRADING_CONFIG != "live" or not self.token:
+            return
+        try:
+            await self.check_public_ip()
+            broker = FyersBroker(None, self.contract_spec, self.make_model())
+            data = await asyncio.to_thread(broker.fetch)
+            self.desk.start_live(broker, sync=data)
+            self.desk.set_live_login(True)
+            await self.start_order_socket()
+        except Exception as exc:
+            LOG.exception("live start failed")
+            self.desk.set_live_login(False, f"Live start failed: {exc}")
+
+    async def start_order_socket(self):
+        """FYERS' order-update socket (orders and trades). Its callbacks run on the SDK's thread and are
+        handed to the event loop; while it is down the order and trade books are read every few seconds."""
+        from fyers_apiv3.FyersWebsocket import order_ws
+        loop = asyncio.get_running_loop()
+        self.order_socket_at = time.monotonic()
+        old, self.order_socket = self.order_socket, None
+        if old is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(old.close_connection), 5)
+        holder = {}
+        def later(handler):
+            return lambda message=None: loop.call_soon_threadsafe(handler, message)
+        def opened():
+            with contextlib.suppress(Exception):
+                holder["socket"].subscribe(data_type="OnOrders,OnTrades")
+            loop.call_soon_threadsafe(self.order_socket_state, True)
+        socket_ = order_ws.FyersOrderSocket(
+            access_token=f"{self.app_id}:{self.token}", write_to_file=False, log_path=str(LOCAL),
+            on_orders=later(self.on_live_order), on_trades=later(self.on_live_trade),
+            on_positions=lambda message: None, on_general=lambda message: None,
+            on_error=later(lambda message: LOG.warning("order socket error: %s", message)),
+            on_connect=opened, on_close=later(lambda message: self.order_socket_state(False)), reconnect=True)
+        holder["socket"] = socket_
+        self.order_socket = socket_
+        await asyncio.to_thread(socket_.connect)
+
+    def order_socket_state(self, up: bool):
+        broker = self.desk.broker
+        if self.desk.mode == "live" and getattr(broker, "socket_up", None) != up:
+            broker.socket_up = up
+            LOG.info("order socket %s", "connected" if up else "disconnected")
+            self.trading_changed("live-socket")
+
+    def on_live_order(self, message):
+        if self.desk.mode == "live":
+            try:
+                self.desk.broker.on_order_message(message)
+            except Exception:
+                LOG.exception("order update failed")
+
+    def on_live_trade(self, message):
+        if self.desk.mode == "live":
+            try:
+                self.desk.broker.on_trade_message(message)
+            except Exception:
+                LOG.exception("trade update failed")
+
+    def live_watch(self):
+        """From the flush loop: the order socket's health and the order/trade book reads."""
+        broker = self.desk.broker
+        socket_ = self.order_socket
+        connected = False
+        if socket_ is not None:
+            with contextlib.suppress(Exception):
+                connected = bool(socket_.is_connected())
+        self.order_socket_state(connected)
+        if not connected and self.token and time.monotonic() - self.order_socket_at >= ORDER_SOCKET_RETRY:
+            self.tasks.append(asyncio.create_task(self.start_order_socket()))
+        if not self.live_syncing and broker.sync_due(time.time()):
+            self.live_syncing = True
+            self.tasks.append(asyncio.create_task(self.live_sync()))
+
+    async def live_sync(self):
+        try:
+            data = await asyncio.to_thread(self.desk.broker.fetch)
+            if self.desk.mode == "live":
+                self.desk.recheck_live(data)
+        except Exception:
+            LOG.exception("live sync failed")
+        finally:
+            self.live_syncing = False
 
     # Trading ------------------------------------------------------------------------------------
     def contract_spec(self, symbol: str):
@@ -611,6 +735,8 @@ class Collector:
         except Exception:
             self.token = ""
             self.fyers = None
+        if self.token:
+            await self.start_live()
 
     async def login(self, code: str):
         session = fyersModel.SessionModel(client_id=self.app_id, secret_key=self.secret,
@@ -626,6 +752,7 @@ class Collector:
                                     "date": datetime.now(IST).date().isoformat()}))
         self.error = ""
         await self.start_feed()
+        await self.start_live()
 
     async def start_feed(self):
         # Two logins in quick succession (a double-clicked FYERS callback) must not run two feed
@@ -1026,11 +1153,14 @@ class Collector:
             if desk is not None and desk.mode != "none":
                 try:
                     desk.housekeeping()
+                    if desk.mode == "live":
+                        self.live_watch()
                 except Exception:
                     LOG.exception("trading housekeeping failed")
-                if self.trading_dirty:
-                    self.trading_dirty = False
-                    await self.broadcast({"type": "trading", "trading": desk.snapshot()})
+            # Also in Normal mode: a live server's login and IP status reach the page before Live starts.
+            if desk is not None and self.trading_dirty:
+                self.trading_dirty = False
+                await self.broadcast({"type": "trading", "trading": desk.snapshot()})
             # The minute ends on the exchange's clock: a PC clock running ahead must not close it early.
             cutoff = int(self.exchange_now()) // 60 * 60
             complete = {}
@@ -1989,6 +2119,28 @@ async def order_chase(request):
     return trading_reply({"order": order})
 
 
+async def live_arm(request):
+    """The start lock: allow new live positions once the start-up check has been reviewed."""
+    body = await _body(request)
+    try:
+        collector.desk.arm_live(bool(body.get("acknowledge")))
+    except OrderRejected as exc:
+        return trading_error(exc)
+    return trading_reply()
+
+
+async def live_recheck(request):
+    """Check the public IP and read FYERS again, then redo the start-up check."""
+    await collector.check_public_ip()
+    if collector.desk.mode == "live":
+        try:
+            data = await asyncio.to_thread(collector.desk.broker.fetch)
+            collector.desk.recheck_live(data)
+        except Exception as exc:
+            return trading_error(exc)
+    return trading_reply()
+
+
 async def position_protect(request):
     """Set, move or remove an open position's stop-loss and target ({symbol, productType, stopLoss?, target?})."""
     body = await _body(request)
@@ -2146,6 +2298,8 @@ async def startup(app):
     collector.tasks.append(asyncio.create_task(collector.load_token()))
     collector.tasks.append(asyncio.create_task(backfill_summaries()))
     collector.tasks.append(asyncio.create_task(collector.load_specs()))
+    if TRADING_CONFIG == "live":
+        collector.tasks.append(asyncio.create_task(collector.ip_loop()))
 
 
 async def shutdown(app):
@@ -2161,6 +2315,9 @@ async def shutdown(app):
     if collector.socket:
         with contextlib.suppress(Exception):
             collector.socket.close_connection()
+    if getattr(collector, "order_socket", None) is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.to_thread(collector.order_socket.close_connection), 3)
     clients = list(collector.clients)
     collector.clients.clear()
     for ws in clients:
@@ -2218,6 +2375,8 @@ def make_app():
     app.router.add_post("/api/orders/cancel", order_cancel)
     app.router.add_post("/api/orders/chase", order_chase)
     app.router.add_post("/api/positions/protect", position_protect)
+    app.router.add_post("/api/trading/live/arm", live_arm)
+    app.router.add_post("/api/trading/live/recheck", live_recheck)
     app.router.add_post("/api/positions/exit", position_exit)
     app.router.add_get("/api/stream", stream)
     app.router.add_get("/", index)
@@ -2228,22 +2387,13 @@ def make_app():
     return app
 
 
-def ensure_port_free(port: int):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+def ensure_port_free(port: int, host: str = HOST):
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as probe:
         try:
-            probe.bind(("127.0.0.1", port))
+            probe.bind((host, port))
         except OSError:
             raise SystemExit(f"Port {port} is already in use. Stop the existing Terminal service "
                              "or set TERMINAL_PORT to another port.") from None
-
-
-def check_trading_config(value: str = TRADING_CONFIG):
-    """Live mode is set only here, by the server's config, and is not built yet (Stage 2)."""
-    if value == "live":
-        raise SystemExit("TERMINAL_TRADING_MODE=live: Live trading is Stage 2 and not built yet. "
-                         "Unset it; Normal and Paper mode are switched from the Trades page.")
-    if value not in ("", "none", "paper"):
-        raise SystemExit(f"TERMINAL_TRADING_MODE={value!r} is not a trading mode (only 'live' is set here).")
 
 
 if __name__ == "__main__":
@@ -2253,5 +2403,5 @@ if __name__ == "__main__":
                         handlers=[logging.FileHandler(LOCAL / "terminal.log"), logging.StreamHandler()])
     ensure_port_free(PORT)
     # Short grace period: requests in flight get a few seconds, not aiohttp's default 60.
-    web.run_app(make_app(), host="127.0.0.1", port=PORT, print=lambda line: LOG.info(line),
+    web.run_app(make_app(), host=HOST, port=PORT, print=lambda line: LOG.info(line),
                 shutdown_timeout=5)

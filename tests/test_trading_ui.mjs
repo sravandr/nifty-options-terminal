@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setLiveState } from '../dist/data.js';
-import { livePositions, dayPnl, dayGross, orderCharges, autoLimit, ticketProblem, renderTicketBook, tradeStrip, modeSwitch, tradeButtons, newTicket, ticketPreview, ticketRequest, ticketPrice, renderTicket, renderTradesPage } from '../dist/trading.js';
+import { livePanel, livePositions, dayPnl, dayGross, orderCharges, autoLimit, ticketProblem, renderTicketBook, tradeStrip, modeSwitch, tradeButtons, newTicket, ticketPreview, ticketRequest, ticketPrice, renderTicket, renderTradesPage } from '../dist/trading.js';
 import { renderSetupCard } from '../dist/strategies.js';
 
 const CE = 'NSE:NIFTY26D2225000CE', FUT = 'NSE:NIFTY26DECFUT';
@@ -336,4 +336,35 @@ test('chart: labels pinned to the same edge, or at close prices, are stacked ins
   assert.equal(boxes[1], plot.y + plot.h - 34);                    // the second sits just above it
   assert.ok(Math.abs(boxes[2] - boxes[3]) >= 17);
   assert.ok(boxes.every(y => y >= plot.y && y <= plot.y + plot.h - 16));
+});
+
+test('Live: before the login, the start-up check with Start live trading, then one status line', () => {
+  const ipOk = { ok: true, note: 'Public IP 203.0.113.7 is the whitelisted IP' }, ipBad = { ok: false, note: 'Public IP 198.51.100.1 is not the whitelisted 203.0.113.7: FYERS will reject orders from here' };
+  const waiting = renderTradesPage({ trading: { mode: 'none', configured: 'live', live: { login: false, ip: ipOk, message: '' } } });
+  assert.match(waiting, /Live mode is configured on this server/);
+  assert.match(waiting, /class="bad"><b>✗<\/b> Not logged in: use <b>Connect FYERS<\/b>/);
+  assert.doesNotMatch(waiting, /Switch to <b>Paper<\/b>/);
+  const issues = [{ kind: 'unprotected', text: 'NIFTY 22 Dec 26 25000 CE MARGIN (+130) has no working stop-loss' }];
+  const locked = paper({ mode: 'live', live: { armed: false, ip: ipOk, socket: false, lastSync: 1797393600, issues, squareOff: '15:15' } });
+  const page = renderTradesPage({ trading: locked });
+  assert.match(page, /START-UP CHECK/);
+  assert.match(page, /socket down, reading FYERS' order book every 3 seconds/);
+  assert.match(page, /1 thing to review:.*<li class="unprotected">NIFTY 22 Dec 26 25000 CE MARGIN \(\+130\) has no working stop-loss<\/li>/s);
+  assert.match(page, /<input type="checkbox" data-live-ack> I have read the points above/);
+  assert.match(page, /data-action="live-arm" >Start live trading/);
+  assert.match(tradeStrip(locked, {}), /LOCKED/);
+  const wrongIp = renderTradesPage({ trading: paper({ mode: 'live', live: { ...locked.live, ip: ipBad, issues: [] } }) });
+  assert.match(wrongIp, /data-action="live-arm" disabled>Start live trading/);
+  assert.match(wrongIp, /FYERS and the terminal agree/);
+  assert.match(tradeStrip(paper({ mode: 'live', live: { armed: true, ip: ipBad } }), {}), /IP ✗/);
+  const armed = paper({ mode: 'live', live: { armed: true, ip: ipOk, socket: true, lastSync: 1797393600, issues: [], squareOff: '15:15' }, funds: { capital: 200000, used: 12000, available: 188000, approximate: false } });
+  const on = renderTradesPage({ trading: armed });
+  assert.match(on, /<div class="live-status "><b>LIVE<\/b><span>IP ✓<\/span><span>order updates connected<\/span>.*square-off 15:15/);
+  assert.doesNotMatch(on, /Start live trading/);
+  assert.match(on, /Used ₹12,000 of ₹2,00,000 \(FYERS\)/);
+  assert.doesNotMatch(tradeStrip(armed, {}), /LOCKED|IP ✗/);
+  const risk = renderTradesPage({ trading: armed, tab: 'risk' });
+  assert.doesNotMatch(risk, /Paper capital|fillModel|slippageTicks/);
+  assert.match(risk, /data-risk-field="maxDailyLoss"/);
+  assert.equal(livePanel(paper()), '');
 });

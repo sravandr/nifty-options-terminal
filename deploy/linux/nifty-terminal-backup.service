@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up the NIFTY Terminal trading records
+
+[Service]
+Type=oneshot
+User=nifty
+Group=nifty
+ExecStart=/bin/bash /opt/nifty-terminal/deploy/linux/backup.sh

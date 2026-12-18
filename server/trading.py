@@ -41,6 +41,10 @@ STATUS = {1: "cancelled", 2: "filled", 4: "transit", 5: "rejected", 6: "pending"
 CANCELLED, FILLED, TRANSIT, REJECTED, PENDING = 1, 2, 4, 5, 6
 ORDER_RATE_PER_SECOND = 4          # hard cap on order actions, well below the exchange's 10/s
 SQUARE_OFF_MINUTE = 15 * 60 + 20   # INTRADAY positions are closed from 15:20 IST, as FYERS does
+LIVE_SQUARE_OFF_MINUTE = 15 * 60 + 15   # live: exit orders from 15:15, ahead of the broker's own square-off
+SQUARE_OFF_CHASE_SECONDS = 20      # a live square-off order not filled by then is moved to the bid / ask
+# Live starts with tight limits; raise them on the Risk tab once the first live days have gone as expected.
+LIVE_DEFAULTS = {"maxDailyLoss": 3000.0, "maxLotsPerOrder": 1, "maxOpenPositions": 2}
 STOP_LIMIT_BUFFER = 0.03           # an exit stop's limit sits 3% beyond its trigger
 STUCK_STOP_SECONDS = 3             # a triggered stop-loss still unfilled after this long is flagged on the page
 FILL_MODELS = ("realistic", "touch")
@@ -633,6 +637,9 @@ class TradingDesk:
         self.quotes = quotes or (lambda symbol: None)
         self.spot = spot or (lambda: None)
         self.configured = configured or ""          # "live" only from the server config (Stage 2)
+        self.live_square_off = LIVE_SQUARE_OFF_MINUTE
+        # Before Live mode starts (no FYERS login yet): what the page shows about it.
+        self.live_status = {"login": False, "ip": None, "message": ""} if self.configured == "live" else None
         self.listeners = []
         self.recent_actions: deque = deque()
         self.deferred: list[dict] = []
@@ -646,6 +653,8 @@ class TradingDesk:
             saved = json.loads(self.meta_path.read_text(encoding="utf-8")).get("mode")
         except (OSError, ValueError, AttributeError):
             pass
+        if self.configured == "live":
+            saved = "none"          # a live server never runs paper; Live starts after the FYERS login
         self.set_mode(saved if saved in ("none", "paper") else "none", persist=False)
 
     # Mode -----------------------------------------------------------------------------------
@@ -654,6 +663,10 @@ class TradingDesk:
             raise OrderRejected("Live mode is set only in the server's configuration, never from the page")
         if mode not in ("none", "paper"):
             raise OrderRejected("Unknown trading mode")
+        if self.configured == "live" and mode != "none":
+            raise OrderRejected("This server is configured for Live trading; Paper mode runs on another machine")
+        if self.mode == "live":
+            raise OrderRejected("Live mode stays on until the server is restarted without TERMINAL_TRADING_MODE=live")
         if mode == self.mode and (mode == "none" or self.log is not None):
             return
         if self.mode == "paper" and mode == "none" and any(o["status"] == PENDING for o in self.broker.orders()):
@@ -687,6 +700,7 @@ class TradingDesk:
         self.plans: dict[str, dict] = {}
         self._ledger_cache: tuple | None = None
         self._stuck: tuple = ()
+        self.live: dict | None = None
         self.deferred = []
         self.kill = False
         self.loss_lock_day = None
@@ -755,6 +769,8 @@ class TradingDesk:
         """Validate, risk-check and send one order. A repeated clientId returns the first result."""
         if self.mode == "none":
             raise TradingDisabled("Trading is off (Normal mode)")
+        if self.mode == "live" and not ((self.live_status or {}).get("ip") or {}).get("ok"):
+            raise OrderRejected(((self.live_status or {}).get("ip") or {}).get("note") or "This server's public IP has not been checked yet")
         client = str(request.get("clientId") or "").strip()[:64]
         if not client:
             raise OrderRejected("clientId is required (it stops a double-click sending an order twice)")
@@ -946,6 +962,8 @@ class TradingDesk:
         reducing = self._reducing(order, book)
         if order.get("role") in ("target", "stop", "square-off") or not order.get("lot"):
             return            # exits the desk itself places; an unknown contract is refused by the broker
+        if self.mode == "live" and not (self.live or {}).get("armed") and not reducing:
+            raise OrderRejected("Live trading is locked until the start-up check is reviewed (Trades page → Start live trading)")
         if self.kill and not reducing:
             raise OrderRejected("Risk: the kill switch is on; only orders that reduce a position are allowed")
         if self.loss_locked(book) and not reducing:
@@ -983,6 +1001,11 @@ class TradingDesk:
 
     def funds(self, book=None) -> dict:
         book = self.positions() if book is None else book
+        seen = getattr(self.broker, "funds_seen", None) if self.mode == "live" else None
+        if seen and seen.get("available") is not None:
+            realized = sum(p["realizedToday"] - p["chargesToday"] for p in book.values())
+            return {"capital": seen.get("total") or 0.0, "realized": round(realized, 2), "used": seen.get("used") or 0.0,
+                    "available": seen["available"], "approximate": False, "source": "FYERS"}
         realized = sum(p["realized"] - p["charges"] for p in book.values())
         used = 0.0
         for p in book.values():
@@ -1093,7 +1116,7 @@ class TradingDesk:
         now = self.clock()
         day = ist_day(now)
         closed = not is_session_time(now)
-        for orders in list(self.broker.working.values()) if isinstance(self.broker, PaperBroker) else ():
+        for orders in list(self.broker.working.values()) if self.mode == "paper" else ():
             for order in list(orders):
                 placed = order.get("placedAt") or now
                 if ist_day(placed) < day or (closed and minute_of_day(now) >= close_minute(now) and ist_day(placed) == day):
@@ -1102,15 +1125,35 @@ class TradingDesk:
         if stuck != self._stuck:
             self._stuck = stuck
             self._changed("stuck")
-        if self.square_off_day != day and is_session_time(now) and minute_of_day(now) >= SQUARE_OFF_MINUTE:
+        cutoff = self.live_square_off if self.mode == "live" else SQUARE_OFF_MINUTE
+        if self.square_off_day != day and is_session_time(now) and minute_of_day(now) >= cutoff:
             self.square_off_day = day
-            self.square_off("Intraday square-off 15:20")
+            self.square_off(f"Intraday square-off {cutoff // 60}:{cutoff % 60:02d}")
+        if self.mode == "live":
+            # A live square-off order still waiting after a while is moved to the bid / ask.
+            for order in self.broker.orders():
+                if order["status"] == PENDING and order.get("role") == "square-off" and \
+                        now - max(order.get("placedAt") or now, order.get("chasedAt") or 0) >= SQUARE_OFF_CHASE_SECONDS:
+                    order["chasedAt"] = now
+                    try:
+                        self.chase(order["id"])
+                    except OrderRejected:
+                        pass
 
     def square_off(self, reason: str):
-        """Cancel open INTRADAY orders and close INTRADAY positions at the last traded price."""
+        """Cancel open INTRADAY orders and close INTRADAY positions: on paper at the last traded price;
+        live with limit orders at the bid (longs) or ask (shorts), moved there again if still waiting."""
         for order in self.broker.orders():
-            if order["status"] == PENDING and order["productType"] == "INTRADAY":
-                self.broker.cancel(order["id"], reason)
+            if order["status"] == PENDING and order["productType"] == "INTRADAY" and not order.get("external"):
+                try:
+                    self.broker.cancel(order["id"], reason)
+                except OrderRejected:
+                    pass
+        if self.mode == "live":
+            for request in self.exit_orders(product="INTRADAY"):
+                self._send_auto({**request, "role": "square-off", "parent": "square-off", "tag": "squareoff"})
+            self._changed("square-off")
+            return
         for (symbol, product), p in self.positions().items():
             if product != "INTRADAY" or not p["netQty"]:
                 continue
@@ -1122,7 +1165,7 @@ class TradingDesk:
                      "side": SELL if p["netQty"] > 0 else BUY, "type": LIMIT, "qty": abs(p["netQty"]),
                      "limitPrice": ltp, "stopPrice": None, "productType": product, "label": spec.get("label") or symbol,
                      "lot": spec.get("lot"), "placedAt": self.clock(), "role": "square-off", "parent": None, "tag": None}
-            if isinstance(self.broker, PaperBroker):
+            if self.mode == "paper":
                 self.broker.fill_now(order, ltp, reason)
         self._changed("square-off")
 
@@ -1141,6 +1184,92 @@ class TradingDesk:
             requests.append({"symbol": sym, "side": SELL if long else BUY, "type": LIMIT, "qty": abs(p["netQty"]),
                              "limitPrice": round_tick(price, spec["tick"]), "productType": prod})
         return requests
+
+    # Live mode (Stage 2) -------------------------------------------------------------------
+    def start_live(self, broker, sync: dict | None = None):
+        """Switch to Live mode with a FYERS broker, after the FYERS login. Only a server configured with
+        TERMINAL_TRADING_MODE=live can do this. Orders and trades are rebuilt from the live log, brought
+        up to date from FYERS, and checked (see live.reconcile); new positions stay locked until the
+        check is reviewed on the Trades page (arm_live)."""
+        if self.configured != "live":
+            raise OrderRejected("Live mode is set only in the server's configuration")
+        if self.mode == "live":
+            self.broker.client = broker.client        # a new day's login: same records, new token
+            self.recheck_live(sync)
+            return
+        if self.log is not None:
+            self.log.close()
+        self.mode = "live"
+        self._reset()
+        self.log = TradeLog(self.local / "trading-live.sqlite3")
+        self.settings.update(LIVE_DEFAULTS)
+        self.settings.update(self.log.setting("risk", {}) or {})
+        self.kill = bool(self.log.setting("kill", False))
+        broker.record = self._record
+        for event in self.log.events():
+            broker.replay(event)
+            self._replay(event)
+        broker.settle()
+        broker.listeners.append(self._broker_event)
+        self.broker = broker
+        self.live = {"armed": False, "startedAt": self.clock(), "issues": [], "checkedAt": None, "seen": {}}
+        self._record("live-start", None, {})
+        self.recheck_live(sync)
+        self._changed("mode")
+
+    def recheck_live(self, sync: dict | None = None):
+        """Read FYERS (or use a read already made) and redo the start-up check."""
+        from live import reconcile
+        if sync is None:
+            self.broker.sync()
+        else:
+            self.broker.apply_sync(sync)
+        issues = reconcile(self.positions(), self.broker, self.specs)
+        if self.live["armed"]:
+            # Once trading, a position difference is reported only if it is still there at the next read:
+            # the trade book and positions can be a moment apart around a fill.
+            seen = self.live.get("seen") or {}
+            keys = {issue["text"] for issue in issues}
+            issues = [i for i in issues if i["kind"] != "position" or i["text"] in seen]
+            self.live["seen"] = {key: True for key in keys}
+        self.live["issues"] = issues
+        self.live["checkedAt"] = self.clock()
+        self._changed("live-check")
+
+    def arm_live(self, acknowledge: bool = False) -> dict:
+        """The start lock: new positions are allowed once the start-up check has been reviewed."""
+        if self.mode != "live":
+            raise OrderRejected("Live mode is not running (log in to FYERS first)")
+        ip = (self.live_status or {}).get("ip") or {}
+        if not ip.get("ok"):
+            raise OrderRejected(ip.get("note") or "This server's public IP has not been checked yet")
+        if self.live["issues"] and not acknowledge:
+            raise OrderRejected("Review the start-up check: tick that you have read it, then start")
+        self.live["armed"] = True
+        self._record("live-armed", None, {"issues": [i["text"] for i in self.live["issues"]]})
+        self._changed("live-armed")
+        return self.live
+
+    def set_live_ip(self, status: dict):
+        if self.live_status is None:
+            return
+        before = (self.live_status.get("ip") or {}).get("ok")
+        self.live_status["ip"] = status
+        if before != status.get("ok"):
+            if self.log is not None and self.mode == "live":
+                self._record("live-ip", None, status)
+            self._changed("live-ip")
+
+    def set_live_login(self, logged_in: bool, message: str = ""):
+        if self.live_status is not None:
+            self.live_status.update({"login": logged_in, "message": message})
+            self._changed("live-login")
+
+    def _live_view(self) -> dict:
+        broker = self.broker
+        return {**(self.live_status or {}), **(self.live or {}), "socket": getattr(broker, "socket_up", False),
+                "lastSync": getattr(broker, "last_sync", None) or None, "syncError": getattr(broker, "sync_error", ""),
+                "squareOff": f"{self.live_square_off // 60}:{self.live_square_off % 60:02d}"}
 
     # Protection on open positions ---------------------------------------------------------
     def stuck_stops(self) -> list[dict]:
@@ -1245,7 +1374,8 @@ class TradingDesk:
     def snapshot(self) -> dict:
         """What the page needs: mode, limits, today's orders and trades, positions and funds."""
         if self.mode == "none":
-            return {"mode": "none", "configured": self.configured or None}
+            return {"mode": "none", "configured": self.configured or None,
+                    **({"live": dict(self.live_status)} if self.live_status is not None else {})}
         now = self.clock()
         today = ist_day(now)
         book = self.positions()
@@ -1276,6 +1406,7 @@ class TradingDesk:
                 "charges": round(sum(t["charges"] for t in trades), 2), "chargeParts": parts,
                 "chargeRates": CHARGE_RATES,
                 "stuckStops": stuck,
+                **({"live": self._live_view()} if self.mode == "live" else {}),
                 "openOrders": sum(1 for o in orders if o["status"] == PENDING),
                 "openPositions": sum(1 for p in positions if p["netQty"])}
 

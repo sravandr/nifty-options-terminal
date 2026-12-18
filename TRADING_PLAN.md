@@ -1,6 +1,6 @@
 # Trading plan: order placement, paper trading and live trading
 
-Status: **Stage 1 built and tested (16 Dec 2026); Stage 2 not started.** Paper mode, the broker interface (`none`, `paper`), risk limits, kill switch, order-rate cap, unique order IDs, the append-only order log, the trading API, the order ticket (trigger entries by default, Margin by default, limit entries, with open positions and orders under it), the Trades page, the top bar strip, charges and net P&L, and position and order lines on the charts (with a one-click ✕ to exit a position; a pending entry's stop-loss and target can be modified), realistic paper fills (bid/ask size, trade-through), the stuck stop-loss alert with Exit now, stop-loss and target on open positions (Add / Edit, BE, draggable chart lines), fill markers on the charts, and round-trip performance stats with a go-live check are in place (`server/trading.py`, `dist/trading.js`; README section "Trading: Normal and Paper mode"). Not yet checked against a live market session: paper fills from real ticks, intraday square-off at 15:20 and the contract details from the daily master; see "Live-session checklist (before Stage 2)" below. Left: Stage 2 (the `fyers` broker, the fake FYERS order API, the Live start lock and start-up reconciliation, cloud setup files), and the journal link for live P&L history.
+Status: **Stage 1 built and tested (16 Dec 2026). Stage 2 built (17 Dec 2026), tested against a fake FYERS API, not yet checked live.** Stage 1: Paper mode, the broker interface, risk limits, kill switch, order-rate cap, unique order IDs, the append-only order log, the trading API, the order ticket, the Trades page, the top bar strip, charges and net P&L, chart lines (draggable SL/TGT, fill markers), realistic paper fills, the stuck stop-loss alert, SL/target on open positions and round-trip stats with a go-live check (`server/trading.py`, `dist/trading.js`). Stage 2: the `fyers` broker with order tags, lost-reply recovery, the order-update socket and book reads (`server/live.py`), the fake FYERS order API (`tests/fake_fyers.py`), the Live start lock with the start-up check, the public-IP check, the live square-off from 15:15, the Live panel on the Trades page, and deploy files for a Mumbai server (AWS or Oracle) and the home-PC fallback (`deploy/`). Not yet done: the Paper live-session checklist below, the server itself, the FYERS trading app, and the go-live checklist. Left to build: the journal link for live P&L history.
 
 ## Goal
 
@@ -98,6 +98,8 @@ Optional: entry, stop-loss and target lines on the CE, PE and Futures charts, wi
 4. Cloud setup files: Linux service definition, startup script, Tailscale setup guide.
 5. README: Live mode marked *built, not yet checked live*, with the go-live checklist below. Then commit.
 
+Built as planned, with these choices: the server runs the whole terminal (data and orders through the one trading app); it is reached through an SSH tunnel on port 4180 (Tailscale optional), so the home collector on 4174 can keep running; FYERS' own reads are the record for funds; orders placed outside the terminal are shown, never changed.
+
 ### Handover
 Before the subscription pauses, update this file's Status line and the README: what's built, what's tested, what's left.
 
@@ -148,6 +150,10 @@ Note anything that differs in this file before starting Stage 2.
 - Whether the data app can use FYERS's margin calculator API. If not, Paper mode shows an approximate margin.
 - Whether FYERS counts rate limits and socket limits per app or per user, for when the local and cloud collectors run at the same time.
 - Whether FYERS accepts a non-India (US-region) IP, if option B is chosen.
+- The error FYERS returns for an order from a non-whitelisted IP (the terminal blocks orders itself when the public IP differs, so this is only a second line).
+- FYERS' intraday square-off time for F&O (the terminal squares off from 15:15; `TERMINAL_LIVE_SQUARE_OFF` changes it).
+- That the order-update socket's messages match the SDK's documented mapping (order `status`, `filledQty`, `tradedPrice`; trade `tradeNumber`, `orderNumber`): check the first live order's log entries.
+- Whether an order's tag comes back exactly as sent (with FYERS' `1:` prefix); a lost reply is found by it.
 - Any new SEBI or exchange requirement, such as an algo ID on each order, and changes to the `fyers-apiv3` package between building and going live.
 
 ## Sources

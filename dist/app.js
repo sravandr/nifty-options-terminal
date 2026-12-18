@@ -846,6 +846,8 @@ function setupTradingEvents(){
       if(getRoute()==='/trades')redrawPage()};
     if(action==='trade-mode'){const mode=target.dataset.value;await act(()=>tradingRequest('/api/trading/mode',{mode}));return}
     if(action==='trade-kill'&&target.dataset.arm==='1'&&target.dataset.armed!=='1'){target.dataset.armed='1';const text=target.innerHTML;target.textContent='Click again to turn the kill switch on';setTimeout(()=>{if(target.isConnected!==false){target.dataset.armed='';target.innerHTML=text}},4000);return}
+    if(action==='live-arm'){const acknowledge=!!document.querySelector('[data-live-ack]')?.checked;await act(()=>tradingRequest('/api/trading/live/arm',{acknowledge}));return}
+    if(action==='live-recheck'){await act(()=>tradingRequest('/api/trading/live/recheck',{}));return}
     if(action==='trade-kill'){await act(()=>tradingRequest('/api/trading/kill',{on:target.dataset.value==='on'}));return}
     if(action==='trade-risk-save'){const draft=tradeUi.riskDraft||{};await act(()=>tradingRequest('/api/trading/risk',draft),{after:()=>{tradeUi.riskDraft=null}});return}
     if(action==='trade-exit'){await act(()=>tradingRequest('/api/positions/exit',{symbol:target.dataset.symbol,productType:target.dataset.product,clientId:`${Date.now()}`}));return}

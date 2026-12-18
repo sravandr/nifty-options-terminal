@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the NIFTY Terminal trading records after the close
+
+[Timer]
+# 16:00 IST on weekdays (the server's clock is set to Asia/Kolkata by setup.sh).
+OnCalendar=Mon..Fri 16:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

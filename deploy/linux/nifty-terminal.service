@@ -1,0 +1,32 @@
+[Unit]
+Description=NIFTY Terminal collector and trading desk
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=nifty
+Group=nifty
+WorkingDirectory=/opt/nifty-terminal
+EnvironmentFile=/etc/nifty-terminal/terminal.env
+Environment=PYTHONUNBUFFERED=1
+# The code folder is read-only to the service: no bytecode caches there.
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/nifty-terminal/.venv/bin/python server/service.py
+# A crash restarts it in 5 s. Live orders, trades and exits are rebuilt from .local/trading-live.sqlite3
+# and FYERS; new positions stay locked until the start-up check is reviewed on the Trades page.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+# Hardening: the service can write only its own .local folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/nifty-terminal/.local
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

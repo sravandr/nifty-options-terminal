@@ -263,3 +263,20 @@ tr:hover .trade-hover,.watch-row:hover .trade-hover,.trade-hover:focus-within{vi
 .go-live.ready{border-color:var(--green,#34bfa4);color:var(--text)}
 .stats-tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-bottom:14px}
 .stats-table .eyebrow{display:block;margin-bottom:6px}
+/* Live mode: start-up check and status */
+.live-panel{border-color:var(--red);margin-bottom:12px}
+.live-panel h2{margin:4px 0 8px;font-size:16px}
+.live-checks{list-style:none;margin:0 0 8px;padding:0;display:flex;flex-direction:column;gap:4px;font-size:12.5px}
+.live-checks li b{display:inline-block;width:16px}
+.live-checks li.ok b{color:var(--green,#34bfa4)}
+.live-checks li.bad b{color:var(--red)}
+.live-issues{margin:0 0 8px 18px;padding:0;font-size:12.5px;display:flex;flex-direction:column;gap:3px}
+.live-issues li.unprotected,.live-issues li.position{color:var(--red)}
+.live-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.live-ack{display:flex;align-items:center;gap:6px;font-size:12.5px}
+.primary-button.danger{background:var(--red);border-color:var(--red);color:#fff}
+.primary-button:disabled{opacity:.5;cursor:not-allowed}
+.live-status{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin-bottom:12px;padding:8px 12px;border:1px solid var(--red);border-radius:6px;font-size:12px;color:var(--muted)}
+.live-status>b{color:var(--red)}
+.live-status .live-issues{flex-basis:100%;margin:2px 0 0 18px}
+.live-status.warn{background:color-mix(in srgb,var(--red) 10%,transparent)}
